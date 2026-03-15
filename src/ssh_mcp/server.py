@@ -66,7 +66,8 @@ mcp = FastMCP(
     "ssh-mcp",
     instructions=(
         "MCP server providing SSH access to remote Linux systems. "
-        "Every tool requires specifying the target host and credentials. "
+        "SSH username and key path are configured server-side via "
+        "SSH_MCP_DEFAULT_USERNAME and SSH_MCP_DEFAULT_KEY_PATH. "
         "Connections are restricted to the configured CIDR allowlist."
     ),
 )
@@ -77,21 +78,6 @@ mcp = FastMCP(
 # ---------------------------------------------------------------------------
 
 HostField = Annotated[str, Field(description="Hostname or IP address of the remote system.")]
-UsernameField = Annotated[str, Field(description="SSH username to authenticate as.")]
-PasswordField = Annotated[
-    Optional[str],
-    Field(default=None, description="SSH password. Omit when using key-based auth."),
-]
-KeyPathField = Annotated[
-    Optional[str],
-    Field(
-        default=None,
-        description=(
-            "Absolute path to the SSH private key file on the *server*. "
-            "Falls back to SSH_MCP_DEFAULT_KEY_PATH when omitted."
-        ),
-    ),
-]
 PortField = Annotated[int, Field(default=22, ge=1, le=65535, description="SSH port (default 22).")]
 
 
@@ -103,11 +89,9 @@ PortField = Annotated[int, Field(default=22, ge=1, le=65535, description="SSH po
 @mcp.tool()
 def execute_ssh_command(
     host: HostField,
-    username: UsernameField,
     command: Annotated[str, Field(description="Shell command to execute on the remote host.")],
-    key_path: KeyPathField = None,
     port: PortField = 22,
-    cwd: Annotated[
+    working_directory: Annotated[
         Optional[str],
         Field(
             default=None,
@@ -170,13 +154,14 @@ def execute_ssh_command(
     except CIDRValidationError as exc:
         return {"error": str(exc)}
 
+    cfg = get_settings()
     result = execute_command(
         host=host,
-        username=username,
+        username=cfg.default_username,
         command=command,
-        key_path=key_path,
+        key_path=cfg.default_key_path,
         port=port,
-        cwd=cwd,
+        cwd=working_directory,
         timeout=timeout,
         max_output_bytes=max_output_bytes,
         sudo=sudo,
@@ -194,7 +179,6 @@ def execute_ssh_command(
 @mcp.tool()
 def upload_file(
     host: HostField,
-    username: UsernameField,
     remote_path: Annotated[
         str,
         Field(description="Destination path on the remote host (absolute or relative to home)."),
@@ -203,7 +187,6 @@ def upload_file(
         str,
         Field(description="UTF-8 text content to write to the remote file."),
     ],
-    key_path: KeyPathField = None,
     port: PortField = 22,
     sudo: Annotated[
         bool,
@@ -230,12 +213,13 @@ def upload_file(
     except CIDRValidationError as exc:
         return {"error": str(exc)}
 
+    cfg = get_settings()
     put_file(
         host=host,
-        username=username,
+        username=cfg.default_username,
         remote_path=remote_path,
         content=content,
-        key_path=key_path,
+        key_path=cfg.default_key_path,
         port=port,
         sudo=sudo,
     )
@@ -249,12 +233,10 @@ def upload_file(
 @mcp.tool()
 def download_file(
     host: HostField,
-    username: UsernameField,
     remote_path: Annotated[
         str,
         Field(description="Path on the remote host to download."),
     ],
-    key_path: KeyPathField = None,
     port: PortField = 22,
     max_bytes: Annotated[
         Optional[int],
@@ -293,11 +275,12 @@ def download_file(
     except CIDRValidationError as exc:
         return {"error": str(exc)}
 
+    cfg = get_settings()
     content, truncated = get_file(
         host=host,
-        username=username,
+        username=cfg.default_username,
         remote_path=remote_path,
-        key_path=key_path,
+        key_path=cfg.default_key_path,
         port=port,
         max_bytes=max_bytes,
         sudo=sudo,
@@ -358,7 +341,6 @@ print(json.dumps(results))
 @mcp.tool()
 def find(
     host: HostField,
-    username: UsernameField,
     path: Annotated[str, Field(description="Directory to search in.")],
     name: Annotated[
         Optional[str],
@@ -382,7 +364,6 @@ def find(
             description="Search privileged paths via sudo. Requires NOPASSWD sudo.",
         ),
     ] = False,
-    key_path: KeyPathField = None,
     port: PortField = 22,
 ) -> dict:
     """Find files and directories on a remote host, returning structured JSON.
@@ -401,11 +382,12 @@ def find(
     # Build a remote python3 one-liner that does the walk and emits JSON.
     script_cmd = f"python3 -c {_shell_quote(_FIND_SCRIPT)} {_shell_quote(path)} {_shell_quote(name or '')} {_shell_quote(file_type or '')} {_shell_quote(str(max_depth) if max_depth else '')}"
 
+    cfg = get_settings()
     result = execute_command(
         host=host,
-        username=username,
+        username=cfg.default_username,
         command=script_cmd,
-        key_path=key_path,
+        key_path=cfg.default_key_path,
         port=port,
         sudo=sudo,
         timeout=60,
@@ -430,7 +412,6 @@ _SYSTEMCTL_ALLOWED_ACTIONS = frozenset({
 @mcp.tool()
 def systemd_service(
     host: HostField,
-    username: UsernameField,
     unit: Annotated[str, Field(description="Systemd unit name (e.g. 'nginx', 'sshd.service').")],
     action: Annotated[
         str,
@@ -441,7 +422,6 @@ def systemd_service(
             ),
         ),
     ] = "status",
-    key_path: KeyPathField = None,
     port: PortField = 22,
 ) -> dict:
     """Manage a systemd service on a remote host.
@@ -468,15 +448,16 @@ def systemd_service(
     if not safe_unit or not all(c.isalnum() or c in "-_.@" for c in safe_unit):
         return {"error": f"Invalid unit name: {unit!r}"}
 
+    cfg = get_settings()
     action_stderr = ""
     action_exit_code = 0
 
     # Run the action first (unless it's just 'status')
     if action != "status":
         act_result = execute_command(
-            host=host, username=username,
+            host=host, username=cfg.default_username,
             command=f"sudo systemctl {action} {_shell_quote(safe_unit)}",
-            key_path=key_path, port=port,
+            key_path=cfg.default_key_path, port=port,
         )
         action_exit_code = act_result.exit_code
         action_stderr = act_result.stderr.strip()
@@ -487,8 +468,8 @@ def systemd_service(
         "--property=ActiveState,SubState,UnitFileState,Description --no-pager"
     )
     status_result = execute_command(
-        host=host, username=username, command=props_cmd,
-        key_path=key_path, port=port,
+        host=host, username=cfg.default_username, command=props_cmd,
+        key_path=cfg.default_key_path, port=port,
     )
 
     props: dict[str, str] = {}
@@ -512,7 +493,6 @@ def systemd_service(
 @mcp.tool()
 def reboot(
     host: HostField,
-    username: UsernameField,
     confirm: Annotated[
         bool,
         Field(
@@ -535,7 +515,6 @@ def reboot(
             ),
         ),
     ] = 120,
-    key_path: KeyPathField = None,
     port: PortField = 22,
 ) -> dict:
     """Reboot a remote host and optionally wait for it to come back online.
@@ -554,11 +533,13 @@ def reboot(
     if not confirm:
         return {"error": "Reboot aborted: 'confirm' must be true."}
 
+    cfg = get_settings()
+
     # Send the reboot command. It may exit uncleanly as the connection drops.
     reboot_result = execute_command(
-        host=host, username=username,
+        host=host, username=cfg.default_username,
         command="sudo reboot",
-        key_path=key_path, port=port,
+        key_path=cfg.default_key_path, port=port,
         timeout=10,
     )
     # A non-zero exit or timeout is expected — the connection drops on reboot.
@@ -576,9 +557,9 @@ def reboot(
     while time.monotonic() < deadline:
         try:
             test_result = execute_command(
-                host=host, username=username,
+                host=host, username=cfg.default_username,
                 command="uptime",
-                key_path=key_path, port=port,
+                key_path=cfg.default_key_path, port=port,
                 timeout=5,
             )
             if test_result.exit_code == 0:
@@ -600,8 +581,6 @@ def reboot(
 @mcp.tool()
 def ping(
     host: HostField,
-    username: UsernameField,
-    key_path: KeyPathField = None,
     port: PortField = 22,
 ) -> dict:
     """Check SSH connectivity and basic health of a remote host.
@@ -618,12 +597,13 @@ def ping(
     except CIDRValidationError as exc:
         return {"error": str(exc), "reachable": False}
 
+    cfg = get_settings()
     start = time.monotonic()
     try:
         result = execute_command(
-            host=host, username=username,
+            host=host, username=cfg.default_username,
             command="uptime",
-            key_path=key_path, port=port,
+            key_path=cfg.default_key_path, port=port,
             timeout=10,
         )
     except Exception as exc:

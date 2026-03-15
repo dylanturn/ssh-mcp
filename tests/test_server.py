@@ -43,7 +43,7 @@ def reset_state():
 class TestExecuteSshCommand:
     def test_cidr_denial_short_circuits(self):
         with patch("ssh_mcp.server.validate_host", side_effect=CIDRValidationError("denied")):
-            result = execute_ssh_command(host="10.0.0.1", username="user", command="ls")
+            result = execute_ssh_command(host="10.0.0.1", command="ls")
         assert "error" in result
         assert "denied" in result["error"]
 
@@ -61,7 +61,7 @@ class TestExecuteSshCommand:
         )
         with patch("ssh_mcp.server.validate_host", return_value="10.0.0.1"), \
              patch("ssh_mcp.server.execute_command", return_value=mock_result):
-            result = execute_ssh_command(host="10.0.0.1", username="user", command="echo hello")
+            result = execute_ssh_command(host="10.0.0.1", command="echo hello")
 
         assert result["stdout"] == "hello\n"
         assert result["stderr"] == ""
@@ -84,7 +84,7 @@ class TestExecuteSshCommand:
         )
         with patch("ssh_mcp.server.validate_host", return_value="10.0.0.1"), \
              patch("ssh_mcp.server.execute_command", return_value=mock_result):
-            result = execute_ssh_command(host="10.0.0.1", username="user", command="sleep 100")
+            result = execute_ssh_command(host="10.0.0.1", command="sleep 100")
 
         assert result["timed_out"] is True
         assert result["exit_code"] == -1
@@ -105,7 +105,7 @@ class TestExecuteSshCommand:
         with patch("ssh_mcp.server.validate_host", return_value="10.0.0.1"), \
              patch("ssh_mcp.server.execute_command", return_value=mock_result):
             result = execute_ssh_command(
-                host="10.0.0.1", username="user", command="cat bigfile", max_output_bytes=100
+                host="10.0.0.1", command="cat bigfile", max_output_bytes=100
             )
 
         assert result["truncated"] is True
@@ -116,7 +116,6 @@ class TestUploadFile:
         with patch("ssh_mcp.server.validate_host", side_effect=CIDRValidationError("denied")):
             result = upload_file(
                 host="10.0.0.1",
-                username="user",
                 remote_path="/tmp/f",
                 content="data",
             )
@@ -127,7 +126,6 @@ class TestUploadFile:
              patch("ssh_mcp.server.put_file") as mock_put:
             result = upload_file(
                 host="10.0.0.1",
-                username="user",
                 remote_path="/tmp/test.txt",
                 content="hello",
             )
@@ -142,7 +140,6 @@ class TestDownloadFile:
         with patch("ssh_mcp.server.validate_host", side_effect=CIDRValidationError("denied")):
             result = download_file(
                 host="10.0.0.1",
-                username="user",
                 remote_path="/tmp/f",
             )
         assert "error" in result
@@ -152,7 +149,6 @@ class TestDownloadFile:
              patch("ssh_mcp.server.get_file", return_value=("file content", False)):
             result = download_file(
                 host="10.0.0.1",
-                username="user",
                 remote_path="/tmp/test.txt",
             )
         assert result["content"] == "file content"
@@ -164,7 +160,6 @@ class TestDownloadFile:
              patch("ssh_mcp.server.get_file", return_value=("partial", True)):
             result = download_file(
                 host="10.0.0.1",
-                username="user",
                 remote_path="/var/log/big.log",
                 max_bytes=100,
             )
@@ -175,7 +170,7 @@ class TestDownloadFile:
 class TestFind:
     def test_cidr_denial(self):
         with patch("ssh_mcp.server.validate_host", side_effect=CIDRValidationError("denied")):
-            result = find(host="10.0.0.1", username="user", path="/tmp")
+            result = find(host="10.0.0.1", path="/tmp")
         assert "error" in result
 
     def test_success_returns_structured_results(self):
@@ -188,7 +183,7 @@ class TestFind:
         )
         with patch("ssh_mcp.server.validate_host", return_value="10.0.0.1"), \
              patch("ssh_mcp.server.execute_command", return_value=mock_result):
-            result = find(host="10.0.0.1", username="user", path="/tmp")
+            result = find(host="10.0.0.1", path="/tmp")
 
         assert result["count"] == 2
         assert result["results"][0]["path"] == "/tmp/a.txt"
@@ -200,7 +195,7 @@ class TestFind:
         )
         with patch("ssh_mcp.server.validate_host", return_value="10.0.0.1"), \
              patch("ssh_mcp.server.execute_command", return_value=mock_result):
-            result = find(host="10.0.0.1", username="user", path="/nonexistent")
+            result = find(host="10.0.0.1", path="/nonexistent")
         assert "error" in result
         assert result["exit_code"] == 1
 
@@ -208,18 +203,18 @@ class TestFind:
 class TestSystemdService:
     def test_cidr_denial(self):
         with patch("ssh_mcp.server.validate_host", side_effect=CIDRValidationError("denied")):
-            result = systemd_service(host="10.0.0.1", username="user", unit="nginx")
+            result = systemd_service(host="10.0.0.1", unit="nginx")
         assert "error" in result
 
     def test_invalid_action_rejected(self):
         with patch("ssh_mcp.server.validate_host", return_value="10.0.0.1"):
-            result = systemd_service(host="10.0.0.1", username="user", unit="nginx", action="destroy")
+            result = systemd_service(host="10.0.0.1", unit="nginx", action="destroy")
         assert "error" in result
         assert "not allowed" in result["error"]
 
     def test_invalid_unit_name_rejected(self):
         with patch("ssh_mcp.server.validate_host", return_value="10.0.0.1"):
-            result = systemd_service(host="10.0.0.1", username="user", unit="nginx; rm -rf /")
+            result = systemd_service(host="10.0.0.1", unit="nginx; rm -rf /")
         assert "error" in result
         assert "Invalid unit name" in result["error"]
 
@@ -233,7 +228,7 @@ class TestSystemdService:
         mock_result = CommandResult(stdout=status_output, stderr="", exit_code=0)
         with patch("ssh_mcp.server.validate_host", return_value="10.0.0.1"), \
              patch("ssh_mcp.server.execute_command", return_value=mock_result):
-            result = systemd_service(host="10.0.0.1", username="user", unit="nginx", action="status")
+            result = systemd_service(host="10.0.0.1", unit="nginx", action="status")
 
         assert result["active_state"] == "active"
         assert result["sub_state"] == "running"
@@ -248,7 +243,7 @@ class TestSystemdService:
         )
         with patch("ssh_mcp.server.validate_host", return_value="10.0.0.1"), \
              patch("ssh_mcp.server.execute_command", side_effect=[action_result, status_result]) as mock_exec:
-            result = systemd_service(host="10.0.0.1", username="user", unit="nginx", action="restart")
+            result = systemd_service(host="10.0.0.1", unit="nginx", action="restart")
 
         assert mock_exec.call_count == 2
         # First call is the restart action
@@ -261,12 +256,12 @@ class TestSystemdService:
 class TestReboot:
     def test_cidr_denial(self):
         with patch("ssh_mcp.server.validate_host", side_effect=CIDRValidationError("denied")):
-            result = reboot(host="10.0.0.1", username="user", confirm=True)
+            result = reboot(host="10.0.0.1", confirm=True)
         assert "error" in result
 
     def test_confirm_false_aborts(self):
         with patch("ssh_mcp.server.validate_host", return_value="10.0.0.1"):
-            result = reboot(host="10.0.0.1", username="user", confirm=False)
+            result = reboot(host="10.0.0.1", confirm=False)
         assert "error" in result
         assert "aborted" in result["error"].lower()
 
@@ -284,7 +279,7 @@ class TestReboot:
         with patch("ssh_mcp.server.validate_host", return_value="10.0.0.1"), \
              patch("ssh_mcp.server.execute_command", side_effect=mock_exec), \
              patch("ssh_mcp.server.time.sleep"):
-            result = reboot(host="10.0.0.1", username="user", confirm=True, wait_timeout=10)
+            result = reboot(host="10.0.0.1", confirm=True, wait_timeout=10)
 
         assert result["rebooted"] is True
         assert result["came_back"] is True
@@ -293,7 +288,7 @@ class TestReboot:
 class TestPing:
     def test_cidr_denial(self):
         with patch("ssh_mcp.server.validate_host", side_effect=CIDRValidationError("denied")):
-            result = ping(host="10.0.0.1", username="user")
+            result = ping(host="10.0.0.1")
         assert result["reachable"] is False
 
     def test_success(self):
@@ -302,7 +297,7 @@ class TestPing:
         )
         with patch("ssh_mcp.server.validate_host", return_value="10.0.0.1"), \
              patch("ssh_mcp.server.execute_command", return_value=mock_result):
-            result = ping(host="10.0.0.1", username="user")
+            result = ping(host="10.0.0.1")
 
         assert result["reachable"] is True
         assert "up 5 days" in result["uptime"]
@@ -312,7 +307,7 @@ class TestPing:
         mock_result = CommandResult(stdout="", stderr="connection refused", exit_code=255)
         with patch("ssh_mcp.server.validate_host", return_value="10.0.0.1"), \
              patch("ssh_mcp.server.execute_command", return_value=mock_result):
-            result = ping(host="10.0.0.1", username="user")
+            result = ping(host="10.0.0.1")
 
         assert result["reachable"] is False
         assert "error" in result

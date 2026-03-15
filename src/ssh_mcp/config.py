@@ -48,6 +48,7 @@ class Settings(BaseSettings):
     known_hosts_path: str | None = None
 
     # SSH defaults
+    default_username: str = "root"
     default_key_path: str | None = None
     default_timeout: int = 30
     max_output_bytes: int = 1_048_576  # 1 MiB
