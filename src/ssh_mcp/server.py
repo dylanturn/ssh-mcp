@@ -102,31 +102,6 @@ def execute_ssh_command(
             ),
         ),
     ] = None,
-    timeout: Annotated[
-        Optional[int],
-        Field(
-            default=None,
-            ge=1,
-            description=(
-                "Command timeout in seconds. "
-                "Defaults to SSH_MCP_DEFAULT_TIMEOUT (30 s). "
-                "Use a larger value for long operations such as package installs."
-            ),
-        ),
-    ] = None,
-    max_output_bytes: Annotated[
-        Optional[int],
-        Field(
-            default=None,
-            ge=1,
-            description=(
-                "Maximum combined stdout+stderr bytes to return. "
-                "Output beyond this limit is silently dropped and "
-                "``truncated`` will be set to ``true``. "
-                "Defaults to SSH_MCP_MAX_OUTPUT_BYTES (1 MiB)."
-            ),
-        ),
-    ] = None,
     sudo: Annotated[
         bool,
         Field(
@@ -162,8 +137,6 @@ def execute_ssh_command(
         key_path=cfg.default_key_path,
         port=port,
         cwd=working_directory,
-        timeout=timeout,
-        max_output_bytes=max_output_bytes,
         sudo=sudo,
     )
     return {
@@ -238,19 +211,6 @@ def download_file(
         Field(description="Path on the remote host to download."),
     ],
     port: PortField = 22,
-    max_bytes: Annotated[
-        Optional[int],
-        Field(
-            default=None,
-            ge=1,
-            description=(
-                "Maximum bytes to return. "
-                "Defaults to SSH_MCP_MAX_OUTPUT_BYTES (1 MiB). "
-                "If the file is larger, only the first *max_bytes* bytes are returned "
-                "and ``truncated`` will be ``true``."
-            ),
-        ),
-    ] = None,
     sudo: Annotated[
         bool,
         Field(
@@ -268,7 +228,7 @@ def download_file(
 
     - **content** (str): UTF-8 decoded file contents.
     - **remote_path** (str): The path that was read.
-    - **truncated** (bool): ``true`` if the file exceeded *max_bytes*.
+    - **truncated** (bool): ``true`` if the file exceeded the server-configured max output size.
     """
     try:
         validate_host(host)
@@ -282,7 +242,6 @@ def download_file(
         remote_path=remote_path,
         key_path=cfg.default_key_path,
         port=port,
-        max_bytes=max_bytes,
         sudo=sudo,
     )
     return {

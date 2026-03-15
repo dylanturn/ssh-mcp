@@ -104,9 +104,7 @@ class TestExecuteSshCommand:
         )
         with patch("ssh_mcp.server.validate_host", return_value="10.0.0.1"), \
              patch("ssh_mcp.server.execute_command", return_value=mock_result):
-            result = execute_ssh_command(
-                host="10.0.0.1", command="cat bigfile", max_output_bytes=100
-            )
+            result = execute_ssh_command(host="10.0.0.1", command="cat bigfile")
 
         assert result["truncated"] is True
 
@@ -161,7 +159,6 @@ class TestDownloadFile:
             result = download_file(
                 host="10.0.0.1",
                 remote_path="/var/log/big.log",
-                max_bytes=100,
             )
         assert result["truncated"] is True
         assert result["content"] == "partial"
