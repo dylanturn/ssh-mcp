@@ -130,6 +130,21 @@ SSH_DIR=/path/to/keys SSH_MCP_ALLOWED_CIDRS="10.0.0.0/8" docker compose up
 
 Remove or comment out the `volumes` block in `docker-compose.yml` if you prefer to supply credentials per-call only.
 
+**Spooled output volume:**
+
+The compose file mounts a named volume `ssh-mcp-spool` at `/var/spool/ssh-mcp` (`SSH_MCP_SPOOL_DIR`) for oversized command output. This is bulk scratch data — up to `SSH_MCP_SPOOL_MAX_BYTES` (256 MiB by default) — so it belongs on a volume rather than in the container's writable layer. Size the volume for that budget, or lower the budget.
+
+The spool holds captured remote output, which can include the contents of privileged files. A named volume outlives `docker compose down`; use `docker compose down -v` to remove it. If spooled output should never touch disk, swap the volume for the tmpfs block commented in `docker-compose.yml`:
+
+```yaml
+- type: tmpfs
+  target: /var/spool/ssh-mcp
+  tmpfs:
+    size: 268435456
+```
+
+Running with `docker run` instead of compose? Pass `-v ssh-mcp-spool:/var/spool/ssh-mcp`. Without any mount the server still works — it falls back to a per-process temp directory removed at shutdown.
+
 **Build and run manually with `docker`:**
 
 ```bash
@@ -137,6 +152,7 @@ docker build -t ssh-mcp .
 
 docker run --rm \
   -e SSH_MCP_ALLOWED_CIDRS="10.0.0.0/8" \
+  -v ssh-mcp-spool:/var/spool/ssh-mcp \
   -p 8000:8000 \
   ssh-mcp
 ```
