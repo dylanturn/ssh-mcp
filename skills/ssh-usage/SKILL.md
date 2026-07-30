@@ -23,11 +23,11 @@ Key parameters:
 - `host` (required): Hostname or IP address.
 - `command` (required): Shell command to run.
 - `working_directory`: Set the working directory for this command. Does NOT persist between calls — every invocation starts from the user's home directory unless you set this.
-- `sudo`: Run with elevated privileges. Requires NOPASSWD sudo on the remote host.
+- `sudo`: Elevate the **whole command string**. Requires NOPASSWD sudo. Not always the right choice — see [Using `sudo`](#using-sudo).
 - `timeout`: Wall-clock seconds for this command. Defaults to ~30s, which is **too short for builds, package installs, and image creation** — set it explicitly for those (e.g. `timeout: 900` for `go build`, `make`, `debootstrap`).
 - `port`: SSH port, defaults to 22.
 
-The command runs through a full shell, so builtins (`cd`, `export`, `source`), pipes, redirections, `&&`/`||`/`;` lists, subshells, and heredocs all work normally.
+The command runs through a full `bash` shell, so builtins (`cd`, `export`, `source`), pipes, redirections, `&&`/`||`/`;` lists, subshells, and heredocs all work normally — under `sudo: true` too. It is non-interactive and **non-login**, which changes what's on PATH; see [The shell is non-login](#the-shell-is-non-login--path-is-not-what-you-expect).
 
 ### `read_command_output` — Read spooled output
 When a response is too large to return inline, the full payload is written to disk and you get an `output_id` handle instead. Pass that handle here to read as much or as little of it as you need. Works for handles from `execute_ssh_command`, `download_file`, and `find`.
@@ -96,16 +96,64 @@ call 2: execute_ssh_command(host, "cat syslog")  # runs in home dir, not /var/lo
 execute_ssh_command(host, "cat syslog", working_directory="/var/log")
 ```
 
-Or combine into one command:
+A leading `cd` also works, but prefer `working_directory` — it survives `sudo: true`, which resets `HOME` and leaves `~` pointing somewhere else:
 ```
-execute_ssh_command(host, "cd /var/log && cat syslog")
+execute_ssh_command(host, "cd /var/log && cat syslog")   # works, but second choice
 ```
+
+### Using `sudo`
+
+`sudo: true` elevates the **entire shell**, so every command in the string runs as root. Inline `sudo` elevates a single command. Do not do both — setting `sudo: true` *and* writing `sudo` inline is redundant.
+
+**Use `sudo: true` when the whole operation is privileged** — especially anything involving redirection or a heredoc. A redirect is performed by the *calling* shell, so inline `sudo` never elevates it:
+
+```
+❌ {"command": "sudo cat > /etc/app/config.json << 'EOF'\n{...}\nEOF"}
+   → "Permission denied"; the file is never written
+
+❌ {"command": "sudo tee /etc/app/config.json > /dev/null << 'EOF'\n{...}\nEOF"}
+   → the `> /dev/null` runs unprivileged
+
+✅ {"sudo": true, "command": "cat > /etc/app/config.json << 'EOF'\n{...}\nEOF\nwc -l /etc/app/config.json"}
+```
+
+**Use inline `sudo` when only part of the work needs privilege.** This is the better choice in a user-owned workspace because it keeps build artifacts owned by the invoking user:
+
+```
+✅ {"working_directory": "/home/claude/app", "command": "make build && sudo make install"}
+```
+
+#### What `sudo: true` changes about the environment
+
+- **PATH is replaced** by sudo's `secure_path`: `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin`. An `export PATH=...` before the command does not survive — sudo discards it. Use absolute paths.
+- **`HOME` becomes `/root`, but the working directory does not change.** `~` and `.` now point at different places. Always use absolute paths under sudo.
+- **Files created are root-owned.** Any later unprivileged command against them fails with "Permission denied". If a subsequent step runs as the normal user, `chown` the artifacts back.
+
+**Never run builds or `go`/`npm`/`pip` installs in a user-owned tree under `sudo: true`** — the artifacts *and* the module/package caches land in `/root` as root, and every later unprivileged command against that tree breaks. Reserve `sudo: true` for system paths (`/etc`, `/usr/local/bin`, `/var/lib`), device nodes, systemd, and package management.
+
+#### Never use interactive elevation
+
+`su -`, `sudo -S`, and `passwd` have no TTY here. They hang until the timeout and produce `su: Authentication failure`. NOPASSWD sudo is configured, so `sudo -n` succeeds.
+
+### The shell is non-login — PATH is not what you expect
+
+Commands run in a non-interactive, **non-login** `bash -c`. That does not source `/etc/profile` or `~/.profile`, so toolchains that add themselves to PATH via login-shell setup are absent **even without sudo**. On this fleet `/usr/local/go/bin/go` exists but `go` is not on PATH.
+
+Prefer an absolute path:
+
+```
+✅ execute_ssh_command(host, "/usr/local/go/bin/go build ./...", working_directory="/src", timeout=900)
+```
+
+Reach for `bash -lc '...'` only when you genuinely need login-shell setup — `nvm`/`pyenv`/`rbenv` shims, proxy variables. It is legitimate there, not redundant.
+
+Otherwise **pass commands directly — do not wrap them in `bash -c` or `sh -c` yourself.** The server already runs your command in a shell; wrapping just nests another one and adds a layer of quoting to get wrong.
 
 ### CIDR allowlist
 The server only allows connections to hosts within the configured CIDR ranges. If a host is outside the allowlist, every tool call returns an error. You cannot change this at runtime — it's a server-side security control.
 
 ### Timeouts
-The default timeout is ~30s. **Set `timeout` explicitly for anything that compiles, downloads, or installs** — `go build`, `make`, `cargo build`, `apt-get install`, `debootstrap`, and Docker builds all routinely exceed 30s:
+`timeout` defaults to 30 seconds and accepts 1–3600; values above the server's maximum are silently clamped rather than rejected. **Set it explicitly for anything that compiles, downloads, or installs** — `go build`, `make`, `cargo build`, `apt-get install`, `debootstrap`, and image pulls all routinely exceed 30s:
 
 ```
 execute_ssh_command(host, "make -j4", working_directory="/src", timeout=900)
@@ -117,9 +165,11 @@ The response always reports `timeout_seconds`, the value actually applied after 
 
 On expiry the server sends SIGTERM to the remote process group, waits briefly, then SIGKILL; you get `timed_out: true`, `exit_code: -1`, and whatever partial output was captured.
 
-For work that outlives any reasonable timeout, background it instead:
-- Start it: `nohup make > /tmp/build.log 2>&1 &`
-- Poll it later: `execute_ssh_command(host, "tail -20 /tmp/build.log")`
+**Never start a foreground daemon, even with a long timeout.** Use systemd, or background it and poll:
+- Start it: `nohup ./server > /var/log/x.log 2>&1 &`
+- Poll it later, in a separate call: `execute_ssh_command(host, "tail -20 /var/log/x.log")`
+
+The same applies to any work that outlives a reasonable timeout — background it rather than raising `timeout` to an hour.
 
 ### Large output is spooled, not lost
 There are two separate limits, and they mean different things:
@@ -194,7 +244,7 @@ Username and SSH key are configured server-side. You do not provide credentials 
 
 8. **Check exit codes** — Always check `exit_code` in the response. A command can produce stdout but still fail (exit code != 0).
 
-9. **Handle sudo correctly** — Use the `sudo` parameter on the tool rather than prefixing commands with `sudo` yourself. The tool handles the wrapping properly. The remote user must have NOPASSWD sudo configured.
+9. **Choose the right sudo** — `sudo: true` for a wholly privileged operation (and always when redirection or a heredoc writes to a privileged path); inline `sudo` when only one step needs it and the rest should stay user-owned. Never both. See [Using `sudo`](#using-sudo) — the environment changes under `sudo: true` in ways that break later unprivileged steps.
 
 10. **Be cautious with reboot** — The `reboot` tool requires explicit `confirm: true`. After a reboot, use `ping` to verify the host is back before running further commands.
 

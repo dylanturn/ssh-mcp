@@ -473,7 +473,14 @@ class TestCommandWrapping:
 
     def test_sudo_still_wraps_the_command(self):
         sent = self._wrapped("systemctl restart nginx", sudo=True)
-        assert "sudo sh -c" in sent
+        assert "sudo bash -c" in sent
+
+    def test_sudo_uses_bash_not_sh(self):
+        # `sh` is dash on Debian/Ubuntu, which would break bashisms for sudo
+        # callers while the non-sudo path (bash) accepts them.
+        sent = self._wrapped("[[ -f /etc/hosts ]] && echo yes", sudo=True)
+        assert "sudo bash -c" in sent
+        assert "sudo sh -c" not in sent
 
 
 class TestTimeoutPlumbing:

@@ -340,7 +340,10 @@ def execute_command(
         wrapped = command
 
     if sudo:
-        full_command = f"sudo sh -c {_shell_quote(wrapped)}"
+        # bash, not sh: the non-sudo path runs the command under bash, and on
+        # Debian/Ubuntu `sh` is dash — using it here would silently break
+        # bashisms (`[[ ]]`, arrays) for sudo callers only.
+        full_command = f"sudo bash -c {_shell_quote(wrapped)}"
     else:
         full_command = wrapped
 
