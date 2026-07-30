@@ -13,11 +13,29 @@ class Settings(BaseSettings):
     - ``SSH_MCP_ALLOWED_CIDRS``: Comma-separated list of CIDR ranges the
       agent is allowed to SSH into, e.g. ``192.168.1.0/24,10.0.0.0/8``.
       **If empty or unset, all connections are denied (deny-by-default).**
+    - ``SSH_MCP_DEFAULT_USERNAME``: SSH username used for every connection
+      (``root``).
     - ``SSH_MCP_DEFAULT_KEY_PATH``: Path to the default private SSH key
       used when no ``key_path`` is provided per-call.
-    - ``SSH_MCP_DEFAULT_TIMEOUT``: Default command timeout in seconds (30).
-    - ``SSH_MCP_MAX_OUTPUT_BYTES``: Default maximum output size in bytes
-      before truncation (1 048 576 = 1 MiB).
+    - ``SSH_MCP_DEFAULT_TIMEOUT``: Default command timeout in seconds (30),
+      used when a call does not pass its own ``timeout``.
+    - ``SSH_MCP_MAX_TIMEOUT``: Ceiling on the per-call ``timeout`` parameter
+      (3600).  Longer requests are clamped to this rather than rejected.
+    - ``SSH_MCP_MAX_OUTPUT_BYTES``: Hard cap on how much output the server
+      will capture at all; anything beyond it is discarded and the result
+      is flagged ``truncated`` (10 485 760 = 10 MiB).
+    - ``SSH_MCP_INLINE_OUTPUT_LIMIT``: Payloads larger than this are written
+      to the spool directory and returned as a head/tail preview plus an
+      ``output_id`` the agent can pass to ``read_command_output``
+      (10 240 bytes).
+    - ``SSH_MCP_SPOOL_DIR``: Directory holding spooled output.  When unset,
+      a per-process temporary directory is created and removed at exit.
+    - ``SSH_MCP_SPOOL_TTL_SECONDS``: Age at which spooled output is swept
+      (3600).  Set to 0 to disable expiry and rely on the size budget alone.
+    - ``SSH_MCP_SPOOL_MAX_BYTES``: Total disk budget for the spool
+      directory; oldest entries are evicted first (268 435 456 = 256 MiB).
+    - ``SSH_MCP_READ_OUTPUT_MAX_BYTES``: Per-call ceiling on how much a
+      single ``read_command_output`` response may return (65 536).
     - ``SSH_MCP_POOL_MAX_IDLE``: Maximum idle connections per target (5).
     - ``SSH_MCP_LOG_LEVEL``: Python logging level name, e.g. ``INFO``.
     - ``SSH_MCP_TRANSPORT``: ``stdio`` (default) or ``streamable-http``.
@@ -51,7 +69,19 @@ class Settings(BaseSettings):
     default_username: str = "root"
     default_key_path: str | None = None
     default_timeout: int = 30
-    max_output_bytes: int = 1_048_576  # 1 MiB
+    max_timeout: int = 3600
+
+    # Output handling.  ``max_output_bytes`` is how much the server will
+    # capture at all; ``inline_output_limit`` is the much smaller threshold
+    # above which a payload is spooled to disk instead of returned inline.
+    max_output_bytes: int = 10_485_760  # 10 MiB
+    inline_output_limit: int = 10_240  # 10 KiB
+
+    # Spooled output store
+    spool_dir: str | None = None
+    spool_ttl_seconds: int = 3600
+    spool_max_bytes: int = 268_435_456  # 256 MiB
+    read_output_max_bytes: int = 65_536  # 64 KiB
 
     # Connection pool
     pool_max_idle: int = 5
