@@ -262,6 +262,25 @@ def _drain(channel: paramiko.Channel, timeout: float) -> tuple[bytes, bytes]:
     return stdout_buf.getvalue(), stderr_buf.getvalue()
 
 
+def _take(chunk: bytes, sink: list[bytes], total: int, limit: int) -> tuple[int, bool]:
+    """Append as much of *chunk* to *sink* as the byte budget allows.
+
+    Returns ``(new_total, dropped_any)``.  ``dropped_any`` is ``True`` whenever
+    any byte was discarded — including when the budget was already exhausted,
+    which is the case the four hand-rolled copies of this logic used to miss.
+    """
+    if not chunk:
+        return total, False
+    room = limit - total
+    if room <= 0:
+        return total, True
+    if len(chunk) > room:
+        sink.append(chunk[:room])
+        return limit, True
+    sink.append(chunk)
+    return total + len(chunk), False
+
+
 def execute_command(
     host: str,
     username: str,
@@ -325,12 +344,6 @@ def execute_command(
     else:
         full_command = wrapped
 
-    # We use a wrapper to capture the PID so we can SIGTERM/SIGKILL on timeout.
-    # The PID is written to fd 3 (a pipe the server controls).
-    # Actual remote command: bash -c 'echo $$; exec <cmd>'
-    # We capture the first line of stdout (the PID) before returning the rest.
-    pid_wrapper = f"bash -c 'echo $$>&3; exec {_shell_quote(full_command)}' 3>/tmp/.ssh_mcp_pid_$$"
-
     start_time = time.monotonic()
     client = pool.acquire(host, port, username, password, key_path)
     timed_out = False
@@ -340,17 +353,22 @@ def execute_command(
         transport = client.get_transport()
         channel = transport.open_session()
         channel.set_combine_stderr(False)
-        # We need to capture the PID via a side channel. Use a simpler approach:
-        # wrap command so it prints PID to stderr line first (with a sentinel).
+        # Announce the shell's PID on stderr so a timeout can SIGTERM/SIGKILL it.
+        #
+        # The command is handed to a *nested* shell rather than exec'd directly:
+        # `exec <cmd>` makes the shell treat the command's first word as a
+        # binary to become, so anything leading with a builtin (`cd`, `export`,
+        # `source`, `ulimit`) dies with "exec: cd: not found" and exit 127 —
+        # and because a failed exec terminates a non-interactive shell, the rest
+        # of a `;`-separated list is discarded too.  `exec bash -c ...` keeps the
+        # PID we just printed (exec replaces the process in place) while letting
+        # the command be a full shell script.
         pid_sentinel = "__SSH_MCP_PID__:"
-        # Escape single quotes in the command for embedding inside bash -c '...'
-        # Do NOT use _shell_quote() here — that adds outer quotes which would
-        # prematurely terminate the bash -c string.
-        escaped_cmd = full_command.replace("'", "'\\''")
-        actual_cmd = (
-            f"bash -c 'printf \"{pid_sentinel}%s\\n\" $$ >&2; exec {escaped_cmd}'"
+        script = (
+            f'printf "{pid_sentinel}%s\\n" $$ >&2; '
+            f"exec bash -c {_shell_quote(full_command)}"
         )
-        channel.exec_command(actual_cmd)
+        channel.exec_command(f"bash -c {_shell_quote(script)}")
 
         stdout_chunks: list[bytes] = []
         stderr_chunks: list[bytes] = []
@@ -374,13 +392,10 @@ def execute_command(
                 # Read stdout
                 if channel.recv_ready():
                     chunk = channel.recv(4096)
-                    if chunk:
-                        if total_bytes < effective_max_bytes:
-                            take = min(len(chunk), effective_max_bytes - total_bytes)
-                            stdout_chunks.append(chunk[:take])
-                            total_bytes += take
-                            if take < len(chunk):
-                                truncated = True
+                    total_bytes, dropped = _take(
+                        chunk, stdout_chunks, total_bytes, effective_max_bytes
+                    )
+                    truncated = truncated or dropped
 
                 # Read stderr (also where our PID sentinel lives)
                 if channel.recv_stderr_ready():
@@ -408,43 +423,43 @@ def execute_command(
                             else:
                                 continue  # keep buffering
 
-                        if total_bytes < effective_max_bytes:
-                            take = min(len(chunk), effective_max_bytes - total_bytes)
-                            stderr_chunks.append(chunk[:take])
-                            total_bytes += take
-                            if take < len(chunk):
-                                truncated = True
+                        total_bytes, dropped = _take(
+                            chunk, stderr_chunks, total_bytes, effective_max_bytes
+                        )
+                        truncated = truncated or dropped
 
             if channel.exit_status_ready():
                 # Final drain
                 while channel.recv_ready():
-                    chunk = channel.recv(4096)
-                    if chunk and total_bytes < effective_max_bytes:
-                        take = min(len(chunk), effective_max_bytes - total_bytes)
-                        stdout_chunks.append(chunk[:take])
-                        total_bytes += take
-                        if take < len(chunk):
-                            truncated = True
+                    total_bytes, dropped = _take(
+                        channel.recv(4096),
+                        stdout_chunks,
+                        total_bytes,
+                        effective_max_bytes,
+                    )
+                    truncated = truncated or dropped
                 while channel.recv_stderr_ready():
-                    chunk = channel.recv_stderr(4096)
-                    if chunk and total_bytes < effective_max_bytes:
-                        take = min(len(chunk), effective_max_bytes - total_bytes)
-                        stderr_chunks.append(chunk[:take])
-                        total_bytes += take
-                        if take < len(chunk):
-                            truncated = True
+                    total_bytes, dropped = _take(
+                        channel.recv_stderr(4096),
+                        stderr_chunks,
+                        total_bytes,
+                        effective_max_bytes,
+                    )
+                    truncated = truncated or dropped
                 break
 
         if timed_out:
             _kill_remote(client, remote_pid, channel)
             # Brief drain of partial output
             partial_stdout, partial_stderr = _drain(channel, POST_KILL_DRAIN_SECONDS)
-            if partial_stdout and total_bytes < effective_max_bytes:
-                take = min(len(partial_stdout), effective_max_bytes - total_bytes)
-                stdout_chunks.append(partial_stdout[:take])
-            if partial_stderr and total_bytes < effective_max_bytes:
-                take = min(len(partial_stderr), effective_max_bytes - total_bytes)
-                stderr_chunks.append(partial_stderr[:take])
+            total_bytes, dropped = _take(
+                partial_stdout, stdout_chunks, total_bytes, effective_max_bytes
+            )
+            truncated = truncated or dropped
+            total_bytes, dropped = _take(
+                partial_stderr, stderr_chunks, total_bytes, effective_max_bytes
+            )
+            truncated = truncated or dropped
 
         exit_code = channel.recv_exit_status() if not timed_out else -1
         channel.close()
@@ -487,10 +502,17 @@ def _kill_remote(
             # Send SIGTERM via a new channel so the original keeps draining
             transport = client.get_transport()
             if transport and transport.is_active():
+                # Signal the whole process group first: for a compound command
+                # (`cd x && make`) the reported PID is the shell, and killing
+                # only it orphans the child still doing the work.  sshd starts
+                # the command as a process-group leader, so `kill -- -PID`
+                # reaches its children; fall back to the bare PID if it does not.
                 kill_cmd = (
-                    f"kill -TERM {remote_pid} 2>/dev/null; "
+                    f"kill -TERM -{remote_pid} 2>/dev/null "
+                    f"|| kill -TERM {remote_pid} 2>/dev/null; "
                     f"sleep {SIGTERM_GRACE_SECONDS}; "
-                    f"kill -KILL {remote_pid} 2>/dev/null"
+                    f"kill -KILL -{remote_pid} 2>/dev/null "
+                    f"|| kill -KILL {remote_pid} 2>/dev/null"
                 )
                 kill_ch = transport.open_session()
                 kill_ch.exec_command(kill_cmd)
@@ -634,15 +656,22 @@ def get_file(
             ch = transport.open_session()
             escaped_path = _shell_quote(remote_path)
             ch.exec_command(f"sudo cat {escaped_path}")
-            raw = b""
+            # Accumulate into a list rather than ``raw += chunk`` — at a 10 MiB
+            # cap the latter is ~13 GiB of memcpy.  We read exactly one chunk
+            # past the cap so a file that is *exactly* max_bytes is not
+            # mis-reported as truncated.
+            chunks: list[bytes] = []
+            total = 0
+            truncated = False
             while True:
                 chunk = ch.recv(4096)
                 if not chunk:
                     break
-                raw += chunk
-                if len(raw) >= effective_max:
-                    raw = raw[:effective_max]
+                total, dropped = _take(chunk, chunks, total, effective_max)
+                if dropped:
+                    truncated = True
                     break
+            raw = b"".join(chunks)
             exit_code = ch.recv_exit_status()
             stderr = b""
             while ch.recv_stderr_ready():
@@ -653,9 +682,6 @@ def get_file(
                     f"sudo cat failed (exit {exit_code}): "
                     f"{stderr.decode('utf-8', errors='replace').strip()}"
                 )
-            # We can't know total file size via sudo cat, so check if we
-            # hit the limit (may have more data we didn't read).
-            truncated = len(raw) >= effective_max
         else:
             sftp = client.open_sftp()
             try:

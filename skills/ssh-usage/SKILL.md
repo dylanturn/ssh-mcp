@@ -1,6 +1,6 @@
 ---
 name: ssh-usage
-description: Usage guide for ssh-mcp MCP server tools. Load when using execute_ssh_command, upload_file, download_file, find, systemd_service, reboot, or ping tools to manage remote Linux hosts over SSH.
+description: Usage guide for ssh-mcp MCP server tools. Load when using execute_ssh_command, read_command_output, upload_file, download_file, find, systemd_service, reboot, or ping tools to manage remote Linux hosts over SSH.
 ---
 
 # ssh-mcp Usage Guide
@@ -15,25 +15,64 @@ Test whether a host is reachable before doing anything else. Returns `reachable`
 Always ping a host first if you're unsure it's online.
 
 ### `execute_ssh_command` — Run shell commands
-Execute a shell command on a remote host. Returns `stdout`, `stderr`, `exit_code`, `timed_out`, `truncated`, and `duration_seconds`.
+Execute a shell command on a remote host. Returns `stdout`, `stderr`, `exit_code`, `timed_out`, `timeout_seconds`, `truncated`, and `duration_seconds`.
+
+Large output is spooled to disk rather than returned in full, which adds `stdout_output_id` / `stderr_output_id` and a `hint` — see [Large output is spooled, not lost](#large-output-is-spooled-not-lost).
 
 Key parameters:
 - `host` (required): Hostname or IP address.
 - `command` (required): Shell command to run.
 - `working_directory`: Set the working directory for this command. Does NOT persist between calls — every invocation starts from the user's home directory unless you set this.
 - `sudo`: Run with elevated privileges. Requires NOPASSWD sudo on the remote host.
+- `timeout`: Wall-clock seconds for this command. Defaults to ~30s, which is **too short for builds, package installs, and image creation** — set it explicitly for those (e.g. `timeout: 900` for `go build`, `make`, `debootstrap`).
 - `port`: SSH port, defaults to 22.
+
+The command runs through a full shell, so builtins (`cd`, `export`, `source`), pipes, redirections, `&&`/`||`/`;` lists, subshells, and heredocs all work normally.
+
+### `read_command_output` — Read spooled output
+When a response is too large to return inline, the full payload is written to disk and you get an `output_id` handle instead. Pass that handle here to read as much or as little of it as you need. Works for handles from `execute_ssh_command`, `download_file`, and `find`.
+
+There is no `host` parameter — the data is already on the MCP server, so reading it costs no SSH round trip.
+
+Key parameters:
+- `output_id` (required): The handle from a previous response.
+- `mode`: How to read it — `head` (default), `tail`, `slice`, `grep`, or `full`.
+- `lines`: Line count for `head`/`tail`/`slice`. Defaults to 100.
+- `pattern`: Regular expression. **Required** for `mode="grep"`.
+- `ignore_case`: Case-insensitive matching for `mode="grep"`.
+- `context`: Lines of context shown around each grep match, like `grep -C`.
+- `max_matches`: Stop after this many matches. Defaults to 100.
+- `start_line`: 1-indexed first line for `mode="slice"`.
+
+Choosing a mode:
+
+| Mode | Use it when |
+|---|---|
+| `grep` | You know roughly what you're looking for — an error, a package name, a path. **Try this first.** Matches come back prefixed with their line number. |
+| `tail` | You want the outcome. For installers, builds, and logs the decisive line is at the end. |
+| `head` | You want to know what kind of output this is. |
+| `slice` | You're walking a region deliberately. Feed `next_start_line` back in to page. |
+| `full` | The payload is genuinely small and you want all of it. |
+
+Every response reports `total_lines`, `total_bytes`, `next_start_line`, a `source` block naming the command and host that produced it, and `truncated` — which here means *this response* hit the per-call ceiling, **not** that data was lost.
+
+```
+read_command_output(output_id="out_a3f19c2b7d10", mode="grep",
+                    pattern="error|warning", ignore_case=true, context=1)
+```
 
 ### `find` — Search for files and directories
 Returns structured JSON results with `path`, `size`, `mtime`, `owner`, `type` (f/d/l), and `mode` for each entry. Supports `name` (substring filter), `file_type` (f or d), and `max_depth` filtering.
 
 Prefer `find` over `execute_ssh_command` with `ls` or shell `find` — it returns structured data that's easier to work with.
 
+Large result sets are spooled as JSONL (one JSON object per line) — `count` stays exact, `results` holds the first 50 entries, and `output_id` gets you the rest.
+
 ### `upload_file` — Write text files to remote hosts
 Upload UTF-8 text content to a remote path via SFTP. Supports `sudo` for writing to privileged paths (stages to /tmp then sudo mv).
 
 ### `download_file` — Read text files from remote hosts
-Download a text file's contents via SFTP. Supports `sudo` for reading privileged files (uses sudo cat). Output may be truncated if the file exceeds the server's max output size (default 1 MiB).
+Download a text file's contents via SFTP. Supports `sudo` for reading privileged files (uses sudo cat). Large files are spooled — `content` becomes a head/tail excerpt and you get an `output_id` to grep or page with `read_command_output`.
 
 ### `systemd_service` — Manage systemd units
 Perform actions on systemd services: `start`, `stop`, `restart`, `reload`, `enable`, `disable`, or `status`. Always returns current unit state after the action. Only these actions are allowed — anything else is rejected.
@@ -66,35 +105,97 @@ execute_ssh_command(host, "cd /var/log && cat syslog")
 The server only allows connections to hosts within the configured CIDR ranges. If a host is outside the allowlist, every tool call returns an error. You cannot change this at runtime — it's a server-side security control.
 
 ### Timeouts
-Commands have a server-configured default timeout (typically 30s). When a command times out, the server sends SIGTERM to the remote process, waits briefly, then SIGKILL. The response will have `timed_out: true` and `exit_code: -1`, with whatever partial output was captured.
+The default timeout is ~30s. **Set `timeout` explicitly for anything that compiles, downloads, or installs** — `go build`, `make`, `cargo build`, `apt-get install`, `debootstrap`, and Docker builds all routinely exceed 30s:
 
-For long-running commands, consider:
-- Running them in the background: `nohup command > /tmp/output.log 2>&1 &`
-- Checking output later: `execute_ssh_command(host, "cat /tmp/output.log")`
+```
+execute_ssh_command(host, "make -j4", working_directory="/src", timeout=900)
+```
 
-### Output truncation
-Both command output and file downloads are capped at the server's max output size (default 1 MiB). When output is truncated, the response includes `truncated: true`. For large files, download in chunks or use `head`/`tail` to get specific portions.
+Wrapping the remote command in `timeout 120 ...` does **not** raise the limit — the server enforces its own deadline outside the remote process, so the outer limit still wins. Use the `timeout` parameter.
+
+The response always reports `timeout_seconds`, the value actually applied after clamping to the server's maximum.
+
+On expiry the server sends SIGTERM to the remote process group, waits briefly, then SIGKILL; you get `timed_out: true`, `exit_code: -1`, and whatever partial output was captured.
+
+For work that outlives any reasonable timeout, background it instead:
+- Start it: `nohup make > /tmp/build.log 2>&1 &`
+- Poll it later: `execute_ssh_command(host, "tail -20 /tmp/build.log")`
+
+### Large output is spooled, not lost
+There are two separate limits, and they mean different things:
+
+| Limit | Signal | Meaning |
+|---|---|---|
+| `SSH_MCP_INLINE_OUTPUT_LIMIT` (10 KB) | `output_id` present | Output was **spooled to disk**. Nothing is lost — go read it. |
+| `SSH_MCP_MAX_OUTPUT_BYTES` (10 MiB) | `truncated: true` | Output exceeded the capture cap. Data was **permanently lost**. |
+
+When a stream is spooled, the inline `stdout` / `stderr` / `content` holds only a head-and-tail excerpt with an omission marker in the middle, and the response gains `stdout_output_id` (or `output_id` for `download_file` / `find`), `stdout_total_lines`, `stdout_total_bytes`, and a `hint`.
+
+A worked example:
+
+```
+execute_ssh_command(host, "apt-get update -y", sudo=true)
+-> {exit_code: 0,
+    stdout: "Get:1 http://...\n… 3894 lines / 806112 bytes omitted — read_command_output(output_id=\"out_a3f19c2b7d10\") …\nReading package lists... Done",
+    stdout_output_id: "out_a3f19c2b7d10", stdout_total_lines: 4021}
+
+read_command_output(output_id="out_a3f19c2b7d10", mode="grep",
+                    pattern="^E:|^W:|error", ignore_case=true)
+-> {matches: 2, content: "3417:E: Could not get lock /var/lib/dpkg/lock-frontend\n--\n3418:W: ..."}
+```
+
+Handles expire (default 1 hour), so read what you need in the same session. If a handle has expired, re-run the original command.
+
+**Do not loop `mode="full"` over a multi-megabyte payload** — it returns one capped page at a time, and paging through all of it recreates exactly the context blowup that spooling exists to prevent. Search with `grep` first, then `tail`.
 
 ### SSH credentials
 Username and SSH key are configured server-side. You do not provide credentials per-call — the server handles authentication automatically.
 
 ## Best Practices
 
-1. **Ping first** — Before running commands on a host, use `ping` to verify connectivity, especially after reboots or when working with hosts you haven't touched recently.
+1. **Filter on the remote host first** — Spooling is a safety net, not the plan. A command whose output you don't need in full should be quieted or filtered before it crosses the wire:
 
-2. **Use `find` for exploration** — When you need to locate files, prefer the `find` tool over `execute_ssh_command` with shell find/ls. It returns structured JSON you can reason about directly.
-
-3. **Use `systemd_service` for services** — Don't manually run `systemctl` via `execute_ssh_command`. The `systemd_service` tool validates actions, sanitizes unit names, and always returns structured state.
-
-4. **Combine related commands** — Since each call is a separate SSH session, chain related commands with `&&` to avoid multiple round trips:
    ```
-   execute_ssh_command(host, "apt-get update && apt-get install -y nginx")
+   apt-get update -qq                      # not: apt-get update -y
+   wget -q https://example.com/big.iso     # not: wget https://...
+   journalctl -u nginx --since -1h | tail -50
+   grep -c ERROR /var/log/app.log          # a count, when a count is all you need
    ```
 
-5. **Check exit codes** — Always check `exit_code` in the response. A command can produce stdout but still fail (exit code != 0).
+   Every avoided spool is a saved round trip. Reach for `read_command_output` when output was *unexpectedly* large, not as a routine second step.
 
-6. **Handle sudo correctly** — Use the `sudo` parameter on the tool rather than prefixing commands with `sudo` yourself. The tool handles the wrapping properly. The remote user must have NOPASSWD sudo configured.
+2. **Read the handle instead of re-running the command** — When a response came back spooled, the full output is already on the server. Searching it is free; re-running the command costs another SSH round trip, another wait, and may not even reproduce (package managers, builds, and `journalctl` are not idempotent).
 
-7. **Be cautious with reboot** — The `reboot` tool requires explicit `confirm: true`. After a reboot, use `ping` to verify the host is back before running further commands.
+   **Wrong:**
+   ```
+   execute_ssh_command(host, "apt-get update -y")            # spooled
+   execute_ssh_command(host, "apt-get update -y | grep ^E:")  # runs it all again
+   ```
 
-8. **Use `upload_file` for config changes** — When you need to write or replace a configuration file, prefer `upload_file` over piping content through `execute_ssh_command`. It's cleaner and handles encoding correctly.
+   **Right:**
+   ```
+   execute_ssh_command(host, "apt-get update -y")            # -> out_a3f19c2b7d10
+   read_command_output(output_id="out_a3f19c2b7d10", mode="grep", pattern="^E:")
+   ```
+
+3. **Set a `timeout` before you need one** — A command that compiles, downloads, or installs will exceed the ~30s default and come back `timed_out: true` with partial output, having wasted the wait. Estimate high; the timeout is a ceiling, not a delay.
+
+4. **Ping first** — Before running commands on a host, use `ping` to verify connectivity, especially after reboots or when working with hosts you haven't touched recently.
+
+5. **Use `find` for exploration** — When you need to locate files, prefer the `find` tool over `execute_ssh_command` with shell find/ls. It returns structured JSON you can reason about directly.
+
+6. **Use `systemd_service` for services** — Don't manually run `systemctl` via `execute_ssh_command`. The `systemd_service` tool validates actions, sanitizes unit names, and always returns structured state.
+
+7. **Combine related commands** — Since each call is a separate SSH session, chain related commands with `&&` to avoid multiple round trips. Remember that a chain needs a `timeout` covering *all* of it:
+   ```
+   execute_ssh_command(host, "apt-get update -qq && apt-get install -y -qq nginx",
+                       sudo=true, timeout=600)
+   ```
+
+8. **Check exit codes** — Always check `exit_code` in the response. A command can produce stdout but still fail (exit code != 0).
+
+9. **Handle sudo correctly** — Use the `sudo` parameter on the tool rather than prefixing commands with `sudo` yourself. The tool handles the wrapping properly. The remote user must have NOPASSWD sudo configured.
+
+10. **Be cautious with reboot** — The `reboot` tool requires explicit `confirm: true`. After a reboot, use `ping` to verify the host is back before running further commands.
+
+11. **Use `upload_file` for config changes** — When you need to write or replace a configuration file, prefer `upload_file` over piping content through `execute_ssh_command`. It's cleaner and handles encoding correctly.

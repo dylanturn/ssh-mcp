@@ -44,6 +44,7 @@ from pydantic import Field
 
 from .config import get_settings
 from .connection import execute_command, get_file, put_file
+from .output_store import OutputNotFoundError, get_store, preview, reset_store
 from .security import CIDRValidationError, validate_host
 
 # ---------------------------------------------------------------------------
@@ -82,6 +83,69 @@ PortField = Annotated[int, Field(default=22, ge=1, le=65535, description="SSH po
 
 
 # ---------------------------------------------------------------------------
+# Output spooling
+# ---------------------------------------------------------------------------
+
+# How many parsed entries ``find`` returns inline alongside a spooled result set.
+_FIND_PREVIEW_ENTRIES = 50
+
+
+def _maybe_spool(
+    text: str,
+    *,
+    source: str,
+    stream: str,
+    host: str,
+    label: str,
+    truncated: bool = False,
+    prefix: str = "",
+) -> tuple[str, dict]:
+    """Return ``(inline_text, extra_keys)`` for a payload of unknown size.
+
+    Payloads at or under ``SSH_MCP_INLINE_OUTPUT_LIMIT`` pass through unchanged
+    with no extra keys, so small responses look exactly as they always have.
+    Anything larger is written to the spool and *inline_text* becomes a head and
+    tail excerpt with an omission marker naming the handle.
+    """
+    cfg = get_settings()
+    if len(text.encode("utf-8")) <= cfg.inline_output_limit:
+        return text, {}
+
+    meta = get_store().store(
+        text,
+        source=source,
+        stream=stream,
+        host=host,
+        label=label,
+        truncated=truncated,
+    )
+    head, tail, omitted_lines, omitted_bytes = preview(text, cfg.inline_output_limit)
+    marker = (
+        f"… {omitted_lines} lines / {omitted_bytes} bytes omitted — "
+        f'read_command_output(output_id="{meta.output_id}") …'
+    )
+    return "\n".join(part for part in (head, marker, tail) if part), {
+        f"{prefix}output_id": meta.output_id,
+        f"{prefix}total_lines": meta.line_count,
+        f"{prefix}total_bytes": meta.byte_size,
+    }
+
+
+def _spool_hint(output_ids: list[str]) -> str:
+    """Tell the agent what the handle is for and how to spend fewer round trips."""
+    cfg = get_settings()
+    ids = ", ".join(f"'{oid}'" for oid in output_ids)
+    return (
+        f"Output was too large to return inline and was spooled to disk as "
+        f"output_id {ids}; the text above is only its head and tail. Read the "
+        f"rest with read_command_output — prefer mode='grep' with a pattern to "
+        f"search it, or mode='tail' to see how it ended. Handles expire after "
+        f"{cfg.spool_ttl_seconds}s. To avoid spooling next time, filter on the "
+        f"remote host (e.g. append '| tail -50', or use -q/--quiet)."
+    )
+
+
+# ---------------------------------------------------------------------------
 # Tools
 # ---------------------------------------------------------------------------
 
@@ -112,17 +176,44 @@ def execute_ssh_command(
             ),
         ),
     ] = False,
+    timeout: Annotated[
+        Optional[int],
+        Field(
+            default=None,
+            ge=1,
+            description=(
+                "Wall-clock timeout in seconds for this command. Defaults to "
+                "the server's SSH_MCP_DEFAULT_TIMEOUT (30s), which is too short "
+                "for builds, package installs, and image creation — raise it for "
+                "those. Clamped to the server's SSH_MCP_MAX_TIMEOUT. Wrapping "
+                "the remote command in `timeout N` does not help: this limit is "
+                "enforced by the server, outside the remote process."
+            ),
+        ),
+    ] = None,
 ) -> dict:
     """Execute a shell command on a remote Linux host via SSH.
+
+    The command runs through a full shell, so builtins (``cd``, ``export``,
+    ``source``), pipes, redirections, ``&&``/``;`` lists, and heredocs all work.
 
     Returns a dictionary with:
 
     - **stdout** (str): Standard output of the command.
     - **stderr** (str): Standard error of the command.
     - **exit_code** (int): Process exit code, or ``-1`` on timeout.
-    - **timed_out** (bool): ``true`` if the command exceeded the timeout.
-    - **truncated** (bool): ``true`` if output was cut off at *max_output_bytes*.
+    - **timed_out** (bool): ``true`` if the command exceeded *timeout*.
+    - **timeout_seconds** (int): The timeout actually applied, after clamping.
+    - **truncated** (bool): ``true`` if output was cut off at *max_output_bytes*
+      — this means data was permanently **lost**.
     - **duration_seconds** (float): Wall-clock execution time.
+
+    When a stream is larger than ``SSH_MCP_INLINE_OUTPUT_LIMIT`` it is spooled
+    to disk instead of returned in full.  ``stdout``/``stderr`` then hold a head
+    and tail excerpt, and the response also carries **stdout_output_id** (or
+    **stderr_output_id**), **stdout_total_lines**, **stdout_total_bytes**, and a
+    **hint**.  Pass the id to ``read_command_output`` to page or grep the rest.
+    Spooling loses nothing — unlike ``truncated``.
     """
     try:
         validate_host(host)
@@ -130,6 +221,7 @@ def execute_ssh_command(
         return {"error": str(exc)}
 
     cfg = get_settings()
+    effective_timeout = min(timeout or cfg.default_timeout, cfg.max_timeout)
     result = execute_command(
         host=host,
         username=cfg.default_username,
@@ -138,15 +230,51 @@ def execute_ssh_command(
         port=port,
         cwd=working_directory,
         sudo=sudo,
+        timeout=effective_timeout,
     )
-    return {
-        "stdout": result.stdout,
-        "stderr": result.stderr,
+
+    stdout, stdout_extra = _maybe_spool(
+        result.stdout,
+        source="execute_ssh_command",
+        stream="stdout",
+        host=host,
+        label=command,
+        truncated=result.truncated,
+        prefix="stdout_",
+    )
+    stderr, stderr_extra = _maybe_spool(
+        result.stderr,
+        source="execute_ssh_command",
+        stream="stderr",
+        host=host,
+        label=command,
+        truncated=result.truncated,
+        prefix="stderr_",
+    )
+
+    payload = {
+        "stdout": stdout,
+        "stderr": stderr,
         "exit_code": result.exit_code,
         "timed_out": result.timed_out,
+        "timeout_seconds": effective_timeout,
         "truncated": result.truncated,
         "duration_seconds": result.duration_seconds,
+        **stdout_extra,
+        **stderr_extra,
     }
+
+    spooled = [
+        extra[key]
+        for extra, key in (
+            (stdout_extra, "stdout_output_id"),
+            (stderr_extra, "stderr_output_id"),
+        )
+        if key in extra
+    ]
+    if spooled:
+        payload["hint"] = _spool_hint(spooled)
+    return payload
 
 
 @mcp.tool()
@@ -229,6 +357,11 @@ def download_file(
     - **content** (str): UTF-8 decoded file contents.
     - **remote_path** (str): The path that was read.
     - **truncated** (bool): ``true`` if the file exceeded the server-configured max output size.
+
+    Files larger than ``SSH_MCP_INLINE_OUTPUT_LIMIT`` are spooled to disk:
+    ``content`` becomes a head and tail excerpt and the response also carries
+    **output_id**, **total_lines**, **total_bytes**, and a **hint**.  Use
+    ``read_command_output`` with that id to grep or page the full file.
     """
     try:
         validate_host(host)
@@ -244,11 +377,126 @@ def download_file(
         port=port,
         sudo=sudo,
     )
-    return {
+
+    content, extra = _maybe_spool(
+        content,
+        source="download_file",
+        stream="content",
+        host=host,
+        label=remote_path,
+        truncated=truncated,
+    )
+    payload = {
         "content": content,
         "remote_path": remote_path,
         "truncated": truncated,
+        **extra,
     }
+    if "output_id" in extra:
+        payload["hint"] = _spool_hint([extra["output_id"]])
+    return payload
+
+
+@mcp.tool()
+def read_command_output(
+    output_id: Annotated[
+        str,
+        Field(
+            description=(
+                "Handle from the ``output_id`` field of a previous "
+                "execute_ssh_command, download_file, or find response."
+            )
+        ),
+    ],
+    mode: Annotated[
+        str,
+        Field(
+            default="head",
+            description=(
+                "'head' — first *lines* lines. 'tail' — last *lines* lines. "
+                "'slice' — *lines* lines starting at *start_line*. "
+                "'grep' — only lines matching *pattern* (prefer this for large "
+                "output). 'full' — everything, capped by the server's per-call "
+                "byte ceiling, which reports *next_start_line* to resume from."
+            ),
+        ),
+    ] = "head",
+    lines: Annotated[
+        int,
+        Field(
+            default=100, ge=1, le=5000, description="Line count for head/tail/slice."
+        ),
+    ] = 100,
+    pattern: Annotated[
+        Optional[str],
+        Field(
+            default=None,
+            description="Python regular expression. Required when mode='grep'.",
+        ),
+    ] = None,
+    ignore_case: Annotated[
+        bool,
+        Field(default=False, description="Case-insensitive matching for mode='grep'."),
+    ] = False,
+    context: Annotated[
+        int,
+        Field(
+            default=0,
+            ge=0,
+            le=20,
+            description="Lines of context around each grep match (like ``grep -C``).",
+        ),
+    ] = 0,
+    max_matches: Annotated[
+        int,
+        Field(
+            default=100, ge=1, le=1000, description="Stop after this many grep matches."
+        ),
+    ] = 100,
+    start_line: Annotated[
+        int,
+        Field(default=1, ge=1, description="1-indexed first line for mode='slice'."),
+    ] = 1,
+) -> dict:
+    """Read output that was too large to return inline and was spooled to disk.
+
+    Returns a dictionary with:
+
+    - **content** (str): The requested excerpt.  In ``grep`` mode each line is
+      prefixed with its 1-indexed line number and blocks are separated by ``--``.
+    - **start_line** / **end_line** (int): Range of the source covered.
+    - **lines_returned** (int), **total_lines** (int), **total_bytes** (int).
+    - **truncated** (bool): ``true`` if this *response* hit the per-call ceiling.
+    - **next_start_line** (int | null): Feed back as *start_line* with
+      ``mode='slice'`` to continue where this response stopped.
+    - **matches** / **matches_returned** (int): ``grep`` mode only.
+    - **source** (dict): Which tool, host, and command produced the output.
+
+    Do not loop ``mode='full'`` over a multi-megabyte payload — that re-creates
+    the context blowup spooling exists to prevent.  Reach for ``grep`` first.
+    """
+    try:
+        return get_store().read(
+            output_id,
+            mode=mode,
+            lines=lines,
+            pattern=pattern,
+            ignore_case=ignore_case,
+            context=context,
+            max_matches=max_matches,
+            start_line=start_line,
+        )
+    except OutputNotFoundError:
+        cfg = get_settings()
+        return {
+            "error": (
+                f"Unknown or expired output_id {output_id!r}. Spooled output expires "
+                f"after {cfg.spool_ttl_seconds}s — re-run the original command to get "
+                "a new handle."
+            )
+        }
+    except ValueError as exc:
+        return {"error": str(exc)}
 
 
 # ---------------------------------------------------------------------------
@@ -332,6 +580,12 @@ def find(
     - **results** (list): Each entry has ``path``, ``size``, ``mtime`` (epoch),
       ``owner``, ``type`` ('f'/'d'/'l'), and ``mode`` (octal string).
     - **count** (int): Number of entries found.
+
+    A large result set is spooled to disk as JSONL (one entry per line):
+    ``count`` stays exact, ``results`` holds only the first 50 entries, and
+    **output_id** / **results_truncated** / **hint** are added.  Grep the
+    spooled JSONL with ``read_command_output`` — or better, narrow the search
+    with ``name``, ``file_type``, or ``max_depth``.
     """
     try:
         validate_host(host)
@@ -360,7 +614,26 @@ def find(
     except json.JSONDecodeError:
         return {"error": "Failed to parse find output", "raw_stdout": result.stdout}
 
-    return {"results": entries, "count": len(entries)}
+    # Spool as JSONL rather than a single JSON blob so that grep/head/tail on
+    # the spooled payload operate on whole entries.
+    _, extra = _maybe_spool(
+        "\n".join(json.dumps(entry) for entry in entries),
+        source="find",
+        stream="results",
+        host=host,
+        label=path,
+    )
+    if not extra:
+        return {"results": entries, "count": len(entries)}
+
+    return {
+        "results": entries[:_FIND_PREVIEW_ENTRIES],
+        "count": len(entries),
+        "results_truncated": True,
+        "results_format": "jsonl",
+        **extra,
+        "hint": _spool_hint([extra["output_id"]]),
+    }
 
 
 _SYSTEMCTL_ALLOWED_ACTIONS = frozenset({
@@ -632,14 +905,19 @@ def main(argv: list[str] | None = None) -> None:
     args = _parse_args(argv)
     _configure_logging(args.log_level)
 
-    if args.transport == "streamable-http":
-        mcp.run(
-            transport="streamable-http",
-            host=args.host,
-            port=args.port,
-        )
-    else:
-        mcp.run(transport="stdio")
+    # ``atexit`` covers a normal exit but not SIGTERM, which is how a container
+    # is stopped — so clear the spool explicitly here too.
+    try:
+        if args.transport == "streamable-http":
+            mcp.run(
+                transport="streamable-http",
+                host=args.host,
+                port=args.port,
+            )
+        else:
+            mcp.run(transport="stdio")
+    finally:
+        reset_store()
 
 
 if __name__ == "__main__":

@@ -10,12 +10,14 @@ import pytest
 
 from ssh_mcp.config import reset_settings
 from ssh_mcp.connection import CommandResult, reset_pool
+from ssh_mcp.output_store import get_store, reset_store
 from ssh_mcp.security import CIDRValidationError
 from ssh_mcp.server import (
     download_file as _download_tool,
     execute_ssh_command as _exec_tool,
     find as _find_tool,
     ping as _ping_tool,
+    read_command_output as _read_output_tool,
     reboot as _reboot_tool,
     systemd_service as _systemd_tool,
     upload_file as _upload_tool,
@@ -29,15 +31,26 @@ find = _find_tool.fn
 systemd_service = _systemd_tool.fn
 reboot = _reboot_tool.fn
 ping = _ping_tool.fn
+read_command_output = _read_output_tool.fn
 
 
 @pytest.fixture(autouse=True)
-def reset_state():
+def reset_state(tmp_path, monkeypatch):
+    monkeypatch.setenv("SSH_MCP_SPOOL_DIR", str(tmp_path / "spool"))
     reset_settings()
     reset_pool()
+    reset_store()
     yield
     reset_settings()
     reset_pool()
+    reset_store()
+
+
+@pytest.fixture
+def small_inline_limit(monkeypatch):
+    """Make spooling easy to trigger without building megabyte fixtures."""
+    monkeypatch.setenv("SSH_MCP_INLINE_OUTPUT_LIMIT", "512")
+    reset_settings()
 
 
 class TestExecuteSshCommand:
@@ -308,3 +321,226 @@ class TestPing:
 
         assert result["reachable"] is False
         assert "error" in result
+
+
+# ---------------------------------------------------------------------------
+# Output spooling
+# ---------------------------------------------------------------------------
+
+
+def _big_text(lines: int = 500, marker: str = "E: Could not get lock") -> str:
+    body = "\n".join(
+        f"Get:{i} http://archive.ubuntu.com/ubuntu noble InRelease"
+        for i in range(1, lines + 1)
+    )
+    return f"{body}\n{marker}\nReading package lists... Done"
+
+
+def _spool_exec(command: str = "apt-get update -y", **kwargs):
+    """Run execute_ssh_command against a mocked CommandResult."""
+    result = CommandResult(exit_code=0, duration_seconds=1.2, **kwargs)
+    with patch("ssh_mcp.server.validate_host", return_value="10.0.0.5"), \
+         patch("ssh_mcp.server.execute_command", return_value=result):
+        return execute_ssh_command(host="10.0.0.5", command=command)
+
+
+class TestExecuteSshCommandSpooling:
+    def test_small_output_response_is_unchanged(self, small_inline_limit):
+        result = _spool_exec(stdout="hello\n", stderr="")
+        assert result["stdout"] == "hello\n"
+        assert set(result) == {
+            "stdout", "stderr", "exit_code", "timed_out", "timeout_seconds",
+            "truncated", "duration_seconds",
+        }
+
+    def test_large_stdout_is_spooled(self, small_inline_limit):
+        text = _big_text()
+        result = _spool_exec(stdout=text, stderr="")
+
+        assert result["stdout_output_id"].startswith("out_")
+        assert result["stdout_total_bytes"] == len(text.encode("utf-8"))
+        assert result["stdout_total_lines"] == len(text.splitlines())
+        assert len(result["stdout"].encode("utf-8")) < len(text.encode("utf-8"))
+        assert "read_command_output" in result["hint"]
+
+    def test_preview_shows_both_head_and_tail(self, small_inline_limit):
+        result = _spool_exec(stdout=_big_text(), stderr="")
+        preview = result["stdout"]
+        assert preview.startswith("Get:1 http")
+        # The decisive line of an apt run is at the end — it must survive.
+        assert "E: Could not get lock" in preview
+        assert "omitted" in preview
+        assert result["stdout_output_id"] in preview
+
+    def test_small_stderr_stays_inline_when_stdout_spools(self, small_inline_limit):
+        result = _spool_exec(stdout=_big_text(), stderr="W: minor warning\n")
+        assert result["stderr"] == "W: minor warning\n"
+        assert "stderr_output_id" not in result
+
+    def test_large_stderr_is_spooled_separately(self, small_inline_limit):
+        result = _spool_exec(stdout=_big_text(), stderr=_big_text(marker="W: noisy"))
+        assert result["stdout_output_id"] != result["stderr_output_id"]
+        assert result["hint"].count("out_") == 2
+
+    def test_capture_truncation_is_recorded(self, small_inline_limit):
+        result = _spool_exec(stdout=_big_text(), stderr="", truncated=True)
+        source = read_command_output(output_id=result["stdout_output_id"])["source"]
+        assert source["truncated"] is True
+        assert source["label"] == "apt-get update -y"
+
+    def test_spooled_payload_is_byte_exact(self, small_inline_limit):
+        text = _big_text()
+        result = _spool_exec(stdout=text, stderr="")
+        full = read_command_output(
+            output_id=result["stdout_output_id"], mode="full", lines=10_000,
+        )
+        # Nothing is lost by spooling — only the inline response is abbreviated.
+        assert full["total_bytes"] == len(text.encode("utf-8"))
+
+
+class TestDownloadFileSpooling:
+    def test_small_file_response_is_unchanged(self, small_inline_limit):
+        with patch("ssh_mcp.server.validate_host", return_value="10.0.0.5"), \
+             patch("ssh_mcp.server.get_file", return_value=("short\n", False)):
+            result = download_file(host="10.0.0.5", remote_path="/etc/hostname")
+        assert result["content"] == "short\n"
+        assert "output_id" not in result
+
+    def test_large_file_is_spooled(self, small_inline_limit):
+        text = _big_text()
+        with patch("ssh_mcp.server.validate_host", return_value="10.0.0.5"), \
+             patch("ssh_mcp.server.get_file", return_value=(text, False)):
+            result = download_file(host="10.0.0.5", remote_path="/var/log/syslog")
+
+        assert result["output_id"].startswith("out_")
+        assert result["total_bytes"] == len(text.encode("utf-8"))
+        assert result["remote_path"] == "/var/log/syslog"
+        assert read_command_output(
+            output_id=result["output_id"], mode="tail", lines=1,
+        )["content"] == "Reading package lists... Done"
+
+
+class TestFindSpooling:
+    @staticmethod
+    def _entries(count):
+        return [
+            {"path": f"/usr/lib/x{i}.so", "size": i, "mtime": 1,
+             "owner": "root", "type": "f", "mode": "0644"}
+            for i in range(count)
+        ]
+
+    def _run(self, entries):
+        mock_result = CommandResult(stdout=json.dumps(entries), stderr="", exit_code=0)
+        with patch("ssh_mcp.server.validate_host", return_value="10.0.0.5"), \
+             patch("ssh_mcp.server.execute_command", return_value=mock_result):
+            return find(host="10.0.0.5", path="/usr")
+
+    def test_small_result_set_is_unchanged(self, small_inline_limit):
+        result = self._run(self._entries(2))
+        assert result["count"] == 2
+        assert len(result["results"]) == 2
+        assert "output_id" not in result
+
+    def test_large_result_set_is_spooled_as_jsonl(self, small_inline_limit):
+        result = self._run(self._entries(400))
+        assert result["count"] == 400  # exact, not the inline slice
+        assert len(result["results"]) == 50
+        assert result["results_truncated"] is True
+        assert result["results_format"] == "jsonl"
+
+    def test_spooled_results_grep_per_entry(self, small_inline_limit):
+        result = self._run(self._entries(400))
+        hit = read_command_output(
+            output_id=result["output_id"], mode="grep", pattern=r"/usr/lib/x37\.so",
+        )
+        assert hit["matches"] == 1
+        payload = hit["content"].split(":", 1)[1]
+        assert json.loads(payload)["size"] == 37
+
+
+class TestReadCommandOutput:
+    @pytest.fixture
+    def output_id(self):
+        return get_store().store(
+            "\n".join(f"line {i}" for i in range(1, 101)),
+            source="execute_ssh_command", stream="stdout",
+            host="10.0.0.5", label="journalctl -u nginx",
+        ).output_id
+
+    def test_head(self, output_id):
+        result = read_command_output(output_id=output_id, mode="head", lines=2)
+        assert result["content"] == "line 1\nline 2"
+        assert result["total_lines"] == 100
+
+    def test_tail(self, output_id):
+        result = read_command_output(output_id=output_id, mode="tail", lines=2)
+        assert result["content"] == "line 99\nline 100"
+
+    def test_slice(self, output_id):
+        result = read_command_output(
+            output_id=output_id, mode="slice", lines=1, start_line=42
+        )
+        assert result["content"] == "line 42"
+
+    def test_grep(self, output_id):
+        result = read_command_output(
+            output_id=output_id, mode="grep", pattern="^line 7$"
+        )
+        assert result["matches"] == 1
+        assert result["content"] == "7:line 7"
+
+    def test_source_metadata_is_echoed(self, output_id):
+        source = read_command_output(output_id=output_id)["source"]
+        assert source["label"] == "journalctl -u nginx"
+
+    def test_unknown_id_returns_actionable_error(self):
+        result = read_command_output(output_id="out_deadbeef1234")
+        assert "Unknown or expired" in result["error"]
+        assert "re-run" in result["error"].lower()
+
+    def test_path_traversal_id_returns_error(self):
+        assert "error" in read_command_output(output_id="../../../etc/passwd")
+
+    def test_grep_without_pattern_returns_error(self, output_id):
+        result = read_command_output(output_id=output_id, mode="grep")
+        assert "requires a pattern" in result["error"]
+
+    def test_invalid_regex_returns_error(self, output_id):
+        result = read_command_output(output_id=output_id, mode="grep", pattern="[")
+        assert "Invalid pattern" in result["error"]
+
+    def test_unknown_mode_lists_valid_modes(self, output_id):
+        result = read_command_output(output_id=output_id, mode="sideways")
+        assert "head" in result["error"] and "grep" in result["error"]
+
+
+class TestExecuteSshCommandTimeout:
+    def _call(self, monkeypatch, **kwargs):
+        result = CommandResult(stdout="", stderr="", exit_code=0)
+        with patch("ssh_mcp.server.validate_host", return_value="10.0.0.5"), \
+             patch("ssh_mcp.server.execute_command", return_value=result) as mock:
+            payload = execute_ssh_command(host="10.0.0.5", command="make", **kwargs)
+        return payload, mock.call_args.kwargs
+
+    def test_defaults_to_the_server_setting(self, monkeypatch):
+        monkeypatch.setenv("SSH_MCP_DEFAULT_TIMEOUT", "30")
+        reset_settings()
+        payload, kwargs = self._call(monkeypatch)
+        assert kwargs["timeout"] == 30
+        assert payload["timeout_seconds"] == 30
+
+    def test_explicit_timeout_is_passed_through(self, monkeypatch):
+        payload, kwargs = self._call(monkeypatch, timeout=900)
+        assert kwargs["timeout"] == 900
+        assert payload["timeout_seconds"] == 900
+
+    def test_timeout_is_clamped_to_the_server_maximum(self, monkeypatch):
+        monkeypatch.setenv("SSH_MCP_MAX_TIMEOUT", "120")
+        reset_settings()
+        payload, kwargs = self._call(monkeypatch, timeout=99_999)
+        assert kwargs["timeout"] == 120
+        assert payload["timeout_seconds"] == 120
+
+    def test_timeout_is_exposed_in_the_tool_schema(self):
+        props = _exec_tool.parameters["properties"]
+        assert "timeout" in props
