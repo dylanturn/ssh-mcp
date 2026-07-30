@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 
 from unittest.mock import MagicMock, patch
 
@@ -13,6 +14,9 @@ from ssh_mcp.connection import CommandResult, reset_pool
 from ssh_mcp.output_store import get_store, reset_store
 from ssh_mcp.security import CIDRValidationError
 from ssh_mcp.server import (
+    _LIBRARY_LOGGERS,
+    _configure_logging,
+    _parse_args,
     download_file as _download_tool,
     execute_ssh_command as _exec_tool,
     find as _find_tool,
@@ -629,3 +633,66 @@ class TestSpoolFailureDegrades:
         payload = self._run(OSError(30, "Read-only file system"))
         assert payload["stdout"].startswith("line")
         assert payload["stdout_total_lines"] == 500
+
+
+class TestLoggingScope:
+    """SSH_MCP_LOG_LEVEL must not turn on dependency logging.
+
+    sse_starlette and the MCP server log whole SSE chunks at DEBUG — that is
+    the full JSON-RPC payload, i.e. the contents of remote files and command
+    output. basicConfig(level=...) set the *root* logger, so raising our own
+    level to debug an SSH problem dumped all of it to the console.
+    """
+
+    @pytest.fixture(autouse=True)
+    def restore_logging(self):
+        """_configure_logging mutates global state; put it back afterwards."""
+        root = logging.getLogger()
+        saved = (root.level, root.handlers[:])
+        levels = {n: logging.getLogger(n).level for n in _LIBRARY_LOGGERS}
+        levels["ssh_mcp"] = logging.getLogger("ssh_mcp").level
+        yield
+        root.setLevel(saved[0])
+        root.handlers[:] = saved[1]
+        for name, level in levels.items():
+            logging.getLogger(name).setLevel(level)
+
+    @staticmethod
+    def _effective(name):
+        return logging.getLogger(name).getEffectiveLevel()
+
+    def test_our_debug_does_not_enable_library_debug(self):
+        _configure_logging("DEBUG", "WARNING")
+        assert self._effective("ssh_mcp.connection") == logging.DEBUG
+        for name in ("sse_starlette.sse", "mcp.server.lowlevel.server",
+                     "uvicorn.access", "httpx"):
+            assert self._effective(name) == logging.WARNING, name
+
+    def test_unlisted_dependencies_are_clamped_too(self):
+        _configure_logging("DEBUG", "WARNING")
+        # Anything without an explicit level falls back to root.
+        assert self._effective("some_future_dependency.wire") == logging.WARNING
+
+    def test_library_debug_is_opt_in(self):
+        _configure_logging("INFO", "DEBUG")
+        assert self._effective("sse_starlette.sse") == logging.DEBUG
+        assert self._effective("ssh_mcp.connection") == logging.INFO
+
+    def test_defaults_are_quiet(self):
+        _configure_logging()
+        assert self._effective("ssh_mcp.connection") == logging.INFO
+        assert self._effective("mcp.server.lowlevel.server") == logging.WARNING
+
+    def test_unknown_level_names_fall_back_safely(self):
+        _configure_logging("NOPE", "ALSO_NOPE")
+        assert self._effective("ssh_mcp.connection") == logging.INFO
+        assert self._effective("sse_starlette.sse") == logging.WARNING
+
+    def test_configuring_twice_does_not_stack_handlers(self):
+        _configure_logging()
+        _configure_logging()
+        assert len(logging.getLogger().handlers) == 1
+
+    def test_cli_exposes_the_library_level(self):
+        args = _parse_args(["--library-log-level", "ERROR"])
+        assert args.library_log_level == "ERROR"

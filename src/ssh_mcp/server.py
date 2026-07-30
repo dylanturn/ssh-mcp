@@ -59,12 +59,54 @@ logger = logging.getLogger(__name__)
 # Logging setup
 # ---------------------------------------------------------------------------
 
-def _configure_logging(level: str = "INFO") -> None:
-    logging.basicConfig(
-        level=getattr(logging, level.upper(), logging.INFO),
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
-        stream=sys.stderr,
+# Libraries that log request/response bodies.  At DEBUG, sse_starlette and the
+# MCP server dump every SSE chunk — which is the full JSON-RPC payload, i.e. the
+# contents of remote files and command output — straight into the container log.
+_LIBRARY_LOGGERS = (
+    "mcp",
+    "sse_starlette",
+    "fastmcp",
+    "uvicorn",
+    "uvicorn.access",
+    "uvicorn.error",
+    "starlette",
+    "httpx",
+    "httpcore",
+    "paramiko",
+)
+
+
+def _level(name: str, default: int = logging.INFO) -> int:
+    return getattr(logging, str(name).upper(), default)
+
+
+def _configure_logging(level: str = "INFO", library_level: str = "WARNING") -> None:
+    """Set up logging so ``SSH_MCP_LOG_LEVEL`` governs *this* package only.
+
+    It used to call ``basicConfig(level=...)``, which sets the **root** logger
+    and so applied to every dependency as well.  Turning on DEBUG to diagnose an
+    SSH problem therefore also turned on the MCP/SSE wire tracing, which logs
+    whole tool results — remote command output — to the console.
+    """
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
     )
+
+    root = logging.getLogger()
+    # Not basicConfig(): it is a no-op once any handler exists, which is easy to
+    # trip over when a dependency configures logging first.
+    for existing in root.handlers[:]:
+        root.removeHandler(existing)
+    root.addHandler(handler)
+
+    # Root level is the fallback for every logger that does not set its own, so
+    # this is what keeps unlisted dependencies quiet too.
+    root.setLevel(_level(library_level, logging.WARNING))
+    for name in _LIBRARY_LOGGERS:
+        logging.getLogger(name).setLevel(_level(library_level, logging.WARNING))
+
+    logging.getLogger("ssh_mcp").setLevel(_level(level))
 
 
 # ---------------------------------------------------------------------------
@@ -978,14 +1020,23 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--log-level",
         default=cfg.log_level,
-        help="Logging level (default: %(default)s).",
+        help="Logging level for ssh-mcp itself (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--library-log-level",
+        default=cfg.library_log_level,
+        help=(
+            "Logging level for dependencies such as MCP and uvicorn "
+            "(default: %(default)s). DEBUG makes the MCP layer log whole "
+            "request/response bodies, including remote command output."
+        ),
     )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> None:
     args = _parse_args(argv)
-    _configure_logging(args.log_level)
+    _configure_logging(args.log_level, args.library_log_level)
 
     # ``atexit`` covers a normal exit but not SIGTERM, which is how a container
     # is stopped — so clear the spool explicitly here too.

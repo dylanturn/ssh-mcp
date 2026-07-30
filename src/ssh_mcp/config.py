@@ -37,7 +37,14 @@ class Settings(BaseSettings):
     - ``SSH_MCP_READ_OUTPUT_MAX_BYTES``: Per-call ceiling on how much a
       single ``read_command_output`` response may return (65 536).
     - ``SSH_MCP_POOL_MAX_IDLE``: Maximum idle connections per target (5).
-    - ``SSH_MCP_LOG_LEVEL``: Python logging level name, e.g. ``INFO``.
+    - ``SSH_MCP_LOG_LEVEL``: Logging level for ssh-mcp's own messages
+      (``INFO``).  Scoped to this package, so raising it to ``DEBUG`` does
+      not also enable dependency logging.
+    - ``SSH_MCP_LIBRARY_LOG_LEVEL``: Logging level for dependencies —
+      MCP, uvicorn, starlette, paramiko (``WARNING``).  Raising this to
+      ``DEBUG`` makes the MCP/SSE layer log whole request and response
+      bodies, which includes captured remote output; use it only for
+      protocol debugging.
     - ``SSH_MCP_TRANSPORT``: ``stdio`` (default) or ``streamable-http``.
     - ``SSH_MCP_HOST``: Bind host for HTTP transport (``0.0.0.0``).
     - ``SSH_MCP_PORT``: Bind port for HTTP transport (8000).
@@ -88,6 +95,7 @@ class Settings(BaseSettings):
 
     # Logging
     log_level: str = "INFO"
+    library_log_level: str = "WARNING"
 
     # Transport
     transport: str = "stdio"
