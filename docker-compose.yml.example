@@ -32,7 +32,10 @@ services:
       # SSH_MCP_SPOOL_MAX_BYTES: "268435456"    # size the volume for this
       # SSH_MCP_READ_OUTPUT_MAX_BYTES: "65536"
       # SSH_MCP_POOL_MAX_IDLE: "5"
-      # SSH_MCP_LOG_LEVEL: INFO
+      # SSH_MCP_LOG_LEVEL: INFO            # ssh-mcp's own messages
+      # SSH_MCP_LIBRARY_LOG_LEVEL: WARNING  # dependencies; DEBUG logs whole
+      #                                     # request/response bodies, which
+      #                                     # includes captured remote output
 
     volumes:
       # Mount your host SSH directory so the server can use existing keys and

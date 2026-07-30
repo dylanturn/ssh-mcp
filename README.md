@@ -66,7 +66,8 @@ All configuration is through **environment variables**:
 | `SSH_MCP_SPOOL_MAX_BYTES` | `268435456` | Total spool disk budget (256 MiB); oldest entries evicted first. |
 | `SSH_MCP_READ_OUTPUT_MAX_BYTES` | `65536` | Per-call ceiling on a `read_command_output` response (64 KiB). |
 | `SSH_MCP_POOL_MAX_IDLE` | `5` | Maximum idle connections per `(host, port, username)` triple. |
-| `SSH_MCP_LOG_LEVEL` | `INFO` | Python logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
+| `SSH_MCP_LOG_LEVEL` | `INFO` | Logging level for ssh-mcp's own messages. Scoped to this package, so `DEBUG` here does **not** enable dependency logging. |
+| `SSH_MCP_LIBRARY_LOG_LEVEL` | `WARNING` | Logging level for dependencies (MCP, uvicorn, starlette, paramiko). **`DEBUG` makes the MCP/SSE layer log whole request and response bodies — including the contents of files and command output you fetched.** Use only for protocol debugging. |
 | `SSH_MCP_TRANSPORT` | `stdio` | `stdio` or `streamable-http`. |
 | `SSH_MCP_HOST` | `0.0.0.0` | Bind host for HTTP transport. |
 | `SSH_MCP_PORT` | `8000` | Bind port for HTTP transport. |
@@ -110,7 +111,13 @@ SSH_MCP_ALLOWED_CIDRS="10.0.0.0/8" ssh-mcp --transport streamable-http --port 80
 
 ### Docker
 
-A `Dockerfile` and `docker-compose.yml` are included. The container defaults to the `streamable-http` transport on port `8000`.
+A `Dockerfile` and `docker-compose.yml.example` are included. The container defaults to the `streamable-http` transport on port `8000`.
+
+Copy the example to create your own compose file — `docker-compose.yml` is gitignored so local edits stay local:
+
+```bash
+cp docker-compose.yml.example docker-compose.yml
+```
 
 **Quick start with docker compose:**
 
@@ -128,13 +135,13 @@ The compose file bind-mounts `~/.ssh` (read-only) into `/root/.ssh` so existing 
 SSH_DIR=/path/to/keys SSH_MCP_ALLOWED_CIDRS="10.0.0.0/8" docker compose up
 ```
 
-Remove or comment out the `volumes` block in `docker-compose.yml` if you prefer to supply credentials per-call only.
+Remove or comment out the `volumes` block in your compose file if you prefer to supply credentials per-call only.
 
 **Spooled output volume:**
 
 The compose file mounts a named volume `ssh-mcp-spool` at `/var/spool/ssh-mcp` (`SSH_MCP_SPOOL_DIR`) for oversized command output. This is bulk scratch data — up to `SSH_MCP_SPOOL_MAX_BYTES` (256 MiB by default) — so it belongs on a volume rather than in the container's writable layer. Size the volume for that budget, or lower the budget.
 
-The spool holds captured remote output, which can include the contents of privileged files. A named volume outlives `docker compose down`; use `docker compose down -v` to remove it. If spooled output should never touch disk, swap the volume for the tmpfs block commented in `docker-compose.yml`:
+The spool holds captured remote output, which can include the contents of privileged files. A named volume outlives `docker compose down`; use `docker compose down -v` to remove it. If spooled output should never touch disk, swap the volume for the tmpfs block commented in the example compose file:
 
 ```yaml
 - type: tmpfs
