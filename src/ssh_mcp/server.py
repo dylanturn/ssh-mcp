@@ -44,7 +44,13 @@ from pydantic import Field
 
 from .config import get_settings
 from .connection import execute_command, get_file, put_file
-from .output_store import OutputNotFoundError, get_store, preview, reset_store
+from .output_store import (
+    OutputNotFoundError,
+    get_store,
+    loss_warning,
+    preview,
+    reset_store,
+)
 from .security import CIDRValidationError, validate_host
 
 # ---------------------------------------------------------------------------
@@ -98,6 +104,7 @@ def _maybe_spool(
     host: str,
     label: str,
     truncated: bool = False,
+    discarded_bytes: int = 0,
     prefix: str = "",
 ) -> tuple[str, dict]:
     """Return ``(inline_text, extra_keys)`` for a payload of unknown size.
@@ -118,6 +125,7 @@ def _maybe_spool(
         host=host,
         label=label,
         truncated=truncated,
+        discarded_bytes=discarded_bytes,
     )
     head, tail, omitted_lines, omitted_bytes = preview(text, cfg.inline_output_limit)
     marker = (
@@ -131,17 +139,31 @@ def _maybe_spool(
     }
 
 
-def _spool_hint(output_ids: list[str]) -> str:
-    """Tell the agent what the handle is for and how to spend fewer round trips."""
+def _spool_hint(
+    output_ids: list[str], *, truncated: bool = False, discarded_bytes: int = 0
+) -> str:
+    """Tell the agent what the handle is for and how to spend fewer round trips.
+
+    When the payload also hit the capture cap the hint *leads* with the loss.
+    The tool description explains the distinction, but that is read once at
+    registration; the hint is read at the moment the agent decides what to do
+    next, so a reassuring "read the rest with read_command_output" there will
+    talk it straight past the fact that there is no rest.
+    """
     cfg = get_settings()
     ids = ", ".join(f"'{oid}'" for oid in output_ids)
+    guidance = (
+        f"Read it with read_command_output — prefer mode='grep' with a pattern "
+        f"to search it, or mode='tail' to see how it ended. Handles expire after "
+        f"{cfg.spool_ttl_seconds}s."
+    )
+    if truncated:
+        return f"{loss_warning(discarded_bytes)} Handle: {ids}. {guidance}"
     return (
         f"Output was too large to return inline and was spooled to disk as "
-        f"output_id {ids}; the text above is only its head and tail. Read the "
-        f"rest with read_command_output — prefer mode='grep' with a pattern to "
-        f"search it, or mode='tail' to see how it ended. Handles expire after "
-        f"{cfg.spool_ttl_seconds}s. To avoid spooling next time, filter on the "
-        f"remote host (e.g. append '| tail -50', or use -q/--quiet)."
+        f"output_id {ids}; the text above is only its head and tail. Nothing was "
+        f"lost. {guidance} To avoid spooling next time, filter on the remote host "
+        f"(e.g. append '| tail -50', or use -q/--quiet)."
     )
 
 
@@ -205,7 +227,9 @@ def execute_ssh_command(
     - **timed_out** (bool): ``true`` if the command exceeded *timeout*.
     - **timeout_seconds** (int): The timeout actually applied, after clamping.
     - **truncated** (bool): ``true`` if output was cut off at *max_output_bytes*
-      — this means data was permanently **lost**.
+      — this means data was permanently **lost**, not spooled.  When set, a
+      **warning** leads the *hint* and **discarded_bytes** says how much went.
+    - **discarded_bytes** (int): Bytes thrown away at the capture cap.
     - **duration_seconds** (float): Wall-clock execution time.
 
     When a stream is larger than ``SSH_MCP_INLINE_OUTPUT_LIMIT`` it is spooled
@@ -240,6 +264,7 @@ def execute_ssh_command(
         host=host,
         label=command,
         truncated=result.truncated,
+        discarded_bytes=result.discarded_bytes,
         prefix="stdout_",
     )
     stderr, stderr_extra = _maybe_spool(
@@ -249,6 +274,7 @@ def execute_ssh_command(
         host=host,
         label=command,
         truncated=result.truncated,
+        discarded_bytes=result.discarded_bytes,
         prefix="stderr_",
     )
 
@@ -259,6 +285,7 @@ def execute_ssh_command(
         "timed_out": result.timed_out,
         "timeout_seconds": effective_timeout,
         "truncated": result.truncated,
+        "discarded_bytes": result.discarded_bytes,
         "duration_seconds": result.duration_seconds,
         **stdout_extra,
         **stderr_extra,
@@ -273,7 +300,14 @@ def execute_ssh_command(
         if key in extra
     ]
     if spooled:
-        payload["hint"] = _spool_hint(spooled)
+        payload["hint"] = _spool_hint(
+            spooled,
+            truncated=result.truncated,
+            discarded_bytes=result.discarded_bytes,
+        )
+    elif result.truncated:
+        # Small enough to stay inline, but still cut at the cap.
+        payload["hint"] = loss_warning(result.discarded_bytes)
     return payload
 
 
@@ -393,7 +427,9 @@ def download_file(
         **extra,
     }
     if "output_id" in extra:
-        payload["hint"] = _spool_hint([extra["output_id"]])
+        payload["hint"] = _spool_hint([extra["output_id"]], truncated=truncated)
+    elif truncated:
+        payload["hint"] = loss_warning()
     return payload
 
 
@@ -455,7 +491,14 @@ def read_command_output(
     ] = 100,
     start_line: Annotated[
         int,
-        Field(default=1, ge=1, description="1-indexed first line for mode='slice'."),
+        Field(
+            default=1,
+            ge=1,
+            description=(
+                "1-indexed line to start from, for mode='slice' and mode='grep'. "
+                "Pass back the 'next_start_line' of a capped response to continue."
+            ),
+        ),
     ] = 1,
 ) -> dict:
     """Read output that was too large to return inline and was spooled to disk.
@@ -466,11 +509,23 @@ def read_command_output(
       prefixed with its 1-indexed line number and blocks are separated by ``--``.
     - **start_line** / **end_line** (int): Range of the source covered.
     - **lines_returned** (int), **total_lines** (int), **total_bytes** (int).
-    - **truncated** (bool): ``true`` if this *response* hit the per-call ceiling.
-    - **next_start_line** (int | null): Feed back as *start_line* with
-      ``mode='slice'`` to continue where this response stopped.
-    - **matches** / **matches_returned** (int): ``grep`` mode only.
-    - **source** (dict): Which tool, host, and command produced the output.
+    - **response_capped** (bool): ``true`` if *this response* hit the per-call
+      ceiling.  Benign — it is not data loss; pass *next_start_line* back to
+      continue.  (Distinct from ``source.truncated``, which is data loss.)
+    - **next_start_line** (int | null): Feed back as *start_line* to continue
+      where this response stopped.  Works for ``slice`` **and** ``grep`` — a
+      resumed grep picks up after the last match already returned.
+    - **matches** (int): Matches remaining from *start_line* onward.
+      **matches_returned** (int): How many of them this response carried.
+    - **source** (dict): Which tool, host, and command produced the output,
+      plus ``truncated`` / ``discarded_bytes``.
+    - **warning** (str, only when the payload was truncated): The captured
+      output is incomplete.
+
+    **If ``source.truncated`` is true, this handle is not the whole story.**
+    Output past the server's capture cap was discarded, not spooled, so a search
+    that returns nothing proves nothing — re-run the command with a remote-side
+    filter instead of concluding the thing is absent.
 
     Do not loop ``mode='full'`` over a multi-megabyte payload — that re-creates
     the context blowup spooling exists to prevent.  Reach for ``grep`` first.

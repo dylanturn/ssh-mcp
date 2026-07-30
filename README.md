@@ -173,7 +173,8 @@ The SSH username and key are configured server-side via `SSH_MCP_DEFAULT_USERNAM
 | `exit_code` | integer | Process exit code, or `-1` on timeout |
 | `timed_out` | boolean | `true` if the command exceeded `timeout` |
 | `timeout_seconds` | integer | The timeout actually applied, after clamping |
-| `truncated` | boolean | `true` if output was cut at `SSH_MCP_MAX_OUTPUT_BYTES` — data was **lost** |
+| `truncated` | boolean | `true` if output was cut at `SSH_MCP_MAX_OUTPUT_BYTES` — data was **lost**, not spooled |
+| `discarded_bytes` | integer | How much output was discarded when `truncated` |
 | `duration_seconds` | float | Wall-clock execution time |
 | `stdout_output_id` | string | *Spooled only.* Handle for `read_command_output` |
 | `stdout_total_lines` / `stdout_total_bytes` | integer | *Spooled only.* Size of the full payload |
@@ -198,9 +199,13 @@ Read output that `execute_ssh_command`, `download_file`, or `find` spooled to di
 | `ignore_case` | boolean | — | Case-insensitive grep |
 | `context` | integer | — | Lines of context around each match, like `grep -C` |
 | `max_matches` | integer | — | Stop after this many matches (default `100`) |
-| `start_line` | integer | — | 1-indexed first line for `mode="slice"` |
+| `start_line` | integer | — | 1-indexed line to start from, for `mode="slice"` and `mode="grep"` |
 
-**Response**: `content`, `start_line`, `end_line`, `lines_returned`, `total_lines`, `total_bytes`, `truncated`, `next_start_line`, `source`, plus `matches` / `matches_returned` in grep mode. Every response is capped at `SSH_MCP_READ_OUTPUT_MAX_BYTES`; when it is, `next_start_line` tells you where to resume with `mode="slice"`.
+**Response**: `content`, `start_line`, `end_line`, `lines_returned`, `total_lines`, `total_bytes`, `response_capped`, `next_start_line`, `source`, plus `matches` / `matches_returned` in grep mode, and `warning` when the payload was truncated.
+
+Every response is capped at `SSH_MCP_READ_OUTPUT_MAX_BYTES`; when it is, `response_capped` is set and `next_start_line` says where to resume — in `grep` mode too, where a resumed search continues after the last match returned.
+
+`response_capped` (this response hit its ceiling — benign) is deliberately *not* named `truncated` (output was permanently lost — serious). `source.truncated` carries the latter through to every read.
 
 ---
 

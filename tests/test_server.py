@@ -350,7 +350,7 @@ class TestExecuteSshCommandSpooling:
         assert result["stdout"] == "hello\n"
         assert set(result) == {
             "stdout", "stderr", "exit_code", "timed_out", "timeout_seconds",
-            "truncated", "duration_seconds",
+            "truncated", "discarded_bytes", "duration_seconds",
         }
 
     def test_large_stdout_is_spooled(self, small_inline_limit):
@@ -544,3 +544,55 @@ class TestExecuteSshCommandTimeout:
     def test_timeout_is_exposed_in_the_tool_schema(self):
         props = _exec_tool.parameters["properties"]
         assert "timeout" in props
+
+
+class TestTruncationIsNotReassuring:
+    """The hint is read when the agent decides what to do next — it must warn.
+
+    Reported: a 1 MiB-capped `ls -laR` produced `truncated: true` alongside a
+    hint saying to "read the rest with read_command_output". There is no rest.
+    """
+
+    def _run(self, stdout, **kw):
+        result = CommandResult(stdout=stdout, stderr="", exit_code=0, **kw)
+        with patch("ssh_mcp.server.validate_host", return_value="10.0.0.5"), \
+             patch("ssh_mcp.server.execute_command", return_value=result):
+            return execute_ssh_command(host="10.0.0.5", command="ls -laR /usr /etc")
+
+    def test_hint_leads_with_the_loss(self, small_inline_limit):
+        payload = self._run("x\n" * 400, truncated=True, discarded_bytes=99_000)
+        hint = payload["hint"]
+        assert hint.startswith("WARNING")
+        assert "99000 bytes" in hint
+        assert "LOST" in hint
+        assert "does NOT prove absence" in hint
+
+    def test_hint_says_nothing_lost_when_only_spooled(self, small_inline_limit):
+        payload = self._run("x\n" * 400)
+        assert "Nothing was lost" in payload["hint"]
+        assert "WARNING" not in payload["hint"]
+
+    def test_truncated_but_inline_still_warns(self, small_inline_limit):
+        # Too small to spool, but still cut at the cap — the warning is the
+        # only signal, since there is no handle to carry it.
+        payload = self._run("short", truncated=True, discarded_bytes=5000)
+        assert "output_id" not in str(sorted(payload))
+        assert payload["hint"].startswith("WARNING")
+
+    def test_reading_the_handle_also_warns(self, small_inline_limit):
+        payload = self._run("x\n" * 400, truncated=True, discarded_bytes=1)
+        result = read_command_output(
+            output_id=payload["stdout_output_id"], mode="grep", pattern="systemd",
+        )
+        assert result["matches"] == 0
+        assert "warning" in result, "a zero-match grep on a cut handle must warn"
+        assert result["source"]["truncated"] is True
+
+    def test_capped_response_flag_is_not_named_truncated(self, small_inline_limit):
+        payload = self._run("line\n" * 400)
+        result = read_command_output(
+            output_id=payload["stdout_output_id"], mode="full", lines=5000,
+        )
+        # `truncated` means data loss; the per-call ceiling must not reuse it.
+        assert "truncated" not in result
+        assert "response_capped" in result

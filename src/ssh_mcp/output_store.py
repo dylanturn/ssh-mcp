@@ -68,6 +68,7 @@ class OutputMeta:
     line_count: int
     created_at: float
     truncated: bool = False  # payload itself hit SSH_MCP_MAX_OUTPUT_BYTES
+    discarded_bytes: int = 0  # how much was lost when truncated
 
     def summary(self) -> dict:
         """Compact provenance block included in read responses."""
@@ -77,7 +78,26 @@ class OutputMeta:
             "host": self.host,
             "label": self.label,
             "truncated": self.truncated,
+            "discarded_bytes": self.discarded_bytes,
         }
+
+
+def loss_warning(discarded_bytes: int = 0) -> str:
+    """The message shown whenever a payload hit the capture cap.
+
+    Data past the cap is discarded at read time, not spooled — so a search of
+    the handle covers only the portion that survived.  An agent that greps a
+    truncated handle and finds nothing must not conclude the thing is absent,
+    which is the single most damaging wrong inference this tool can invite.
+    """
+    amount = f"{discarded_bytes} bytes" if discarded_bytes else "An unknown amount"
+    return (
+        f"WARNING: output exceeded the server's capture limit and was cut. "
+        f"{amount} of output was permanently LOST and is NOT in the spool — the "
+        f"handle holds only the portion captured before the cut. A search that "
+        f"finds nothing here does NOT prove absence. Re-run the command with a "
+        f"remote-side filter (| grep …, | tail -200, -q) to capture what you need."
+    )
 
 
 def _clamp(line: str) -> str:
@@ -195,6 +215,7 @@ class OutputStore:
         host: str,
         label: str,
         truncated: bool = False,
+        discarded_bytes: int = 0,
     ) -> OutputMeta:
         """Write *data* to the spool and return its :class:`OutputMeta`."""
         raw = data.encode("utf-8")
@@ -208,6 +229,7 @@ class OutputStore:
             line_count=len(data.splitlines()),
             created_at=time.time(),
             truncated=truncated,
+            discarded_bytes=discarded_bytes,
         )
 
         with self._lock:
@@ -281,7 +303,8 @@ class OutputStore:
 
         if mode == "grep":
             body = _grep(
-                all_lines, pattern, ignore_case, context, max_matches, max_bytes
+                all_lines, pattern, ignore_case, context, max_matches, max_bytes,
+                start_line,
             )
         else:
             body = _span(all_lines, mode, lines, start_line, max_bytes)
@@ -295,6 +318,8 @@ class OutputStore:
                 "source": meta.summary(),
             }
         )
+        if meta.truncated:
+            body["warning"] = loss_warning(meta.discarded_bytes)
         return body
 
     def list(self) -> list[OutputMeta]:
@@ -432,7 +457,7 @@ def _span(
         "start_line": first + 1 if kept else 0,
         "end_line": first + len(kept),
         "lines_returned": len(kept),
-        "truncated": len(kept) < len(window),
+        "response_capped": len(kept) < len(window),
         "next_start_line": next_start_line,
     }
 
@@ -444,8 +469,15 @@ def _grep(
     context: int,
     max_matches: int,
     ceiling: int,
+    start_line: int = 1,
 ) -> dict:
-    """Build the response body for a regex search, in ``grep -n -C`` style."""
+    """Build the response body for a regex search, in ``grep -n -C`` style.
+
+    Searching starts at *start_line* so a capped result can be resumed: feed the
+    returned ``next_start_line`` back in and the scan picks up after the last
+    match already emitted.  Without that, a haystack with more matches than
+    ``max_matches`` allows would have an unreachable tail.
+    """
     if not pattern:
         raise ValueError("mode='grep' requires a pattern.")
     try:
@@ -453,7 +485,12 @@ def _grep(
     except re.error as exc:
         raise ValueError(f"Invalid pattern {pattern!r}: {exc}") from exc
 
-    hits = [i for i, line in enumerate(all_lines) if regex.search(line)]
+    offset = max(start_line - 1, 0)
+    hits = [
+        i for i, line in enumerate(all_lines) if i >= offset and regex.search(line)
+    ]
+    # Matches before *offset* are not re-counted, so `matches` is always "how
+    # many remain from here", which is what a resuming caller needs.
     selected = set(hits[:max_matches])
 
     # Expand each hit by *context* lines, merging overlapping windows.
@@ -499,6 +536,14 @@ def _grep(
     if rendered and rendered[-1] == "--":  # block separator with nothing after it
         rendered.pop()
 
+    # Resume point: the line after the last match actually emitted, so a repeat
+    # call with the same pattern continues rather than repeating itself.
+    emitted = sorted(i for i in selected if i + 1 <= last_line)
+    capped = hit_ceiling or matches_returned < len(hits)
+    next_start_line = emitted[-1] + 2 if capped and emitted else None
+    if next_start_line is not None and next_start_line > len(all_lines):
+        next_start_line = None
+
     return {
         "content": "\n".join(rendered),
         "start_line": first_line,
@@ -506,8 +551,8 @@ def _grep(
         "lines_returned": sum(1 for line in rendered if line != "--"),
         "matches": len(hits),
         "matches_returned": matches_returned,
-        "truncated": hit_ceiling or matches_returned < len(hits),
-        "next_start_line": None,
+        "response_capped": capped,
+        "next_start_line": next_start_line,
     }
 
 

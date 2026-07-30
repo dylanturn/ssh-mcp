@@ -61,6 +61,9 @@ class CommandResult:
     timed_out: bool = False
     truncated: bool = False
     duration_seconds: float = 0.0
+    # Bytes thrown away after the capture cap was reached.  Non-zero exactly
+    # when *truncated* is set; this data is permanently lost, not spooled.
+    discarded_bytes: int = 0
 
 
 @dataclass
@@ -262,23 +265,25 @@ def _drain(channel: paramiko.Channel, timeout: float) -> tuple[bytes, bytes]:
     return stdout_buf.getvalue(), stderr_buf.getvalue()
 
 
-def _take(chunk: bytes, sink: list[bytes], total: int, limit: int) -> tuple[int, bool]:
+def _take(chunk: bytes, sink: list[bytes], total: int, limit: int) -> tuple[int, int]:
     """Append as much of *chunk* to *sink* as the byte budget allows.
 
-    Returns ``(new_total, dropped_any)``.  ``dropped_any`` is ``True`` whenever
-    any byte was discarded — including when the budget was already exhausted,
-    which is the case the four hand-rolled copies of this logic used to miss.
+    Returns ``(new_total, discarded)`` where *discarded* is the number of bytes
+    thrown away — including when the budget was already exhausted, which is the
+    case the four hand-rolled copies of this logic used to miss.  The channel is
+    drained to EOF either way, so counting what we drop is free and lets callers
+    report exactly how much output was lost rather than merely that some was.
     """
     if not chunk:
-        return total, False
+        return total, 0
     room = limit - total
     if room <= 0:
-        return total, True
+        return total, len(chunk)
     if len(chunk) > room:
         sink.append(chunk[:room])
-        return limit, True
+        return limit, len(chunk) - room
     sink.append(chunk)
-    return total + len(chunk), False
+    return total + len(chunk), 0
 
 
 def execute_command(
@@ -376,7 +381,7 @@ def execute_command(
         stdout_chunks: list[bytes] = []
         stderr_chunks: list[bytes] = []
         total_bytes = 0
-        truncated = False
+        discarded_bytes = 0
         pid_line_buf = b""
         pid_extracted = False
 
@@ -398,7 +403,7 @@ def execute_command(
                     total_bytes, dropped = _take(
                         chunk, stdout_chunks, total_bytes, effective_max_bytes
                     )
-                    truncated = truncated or dropped
+                    discarded_bytes += dropped
 
                 # Read stderr (also where our PID sentinel lives)
                 if channel.recv_stderr_ready():
@@ -429,7 +434,7 @@ def execute_command(
                         total_bytes, dropped = _take(
                             chunk, stderr_chunks, total_bytes, effective_max_bytes
                         )
-                        truncated = truncated or dropped
+                        discarded_bytes += dropped
 
             if channel.exit_status_ready():
                 # Final drain
@@ -440,7 +445,7 @@ def execute_command(
                         total_bytes,
                         effective_max_bytes,
                     )
-                    truncated = truncated or dropped
+                    discarded_bytes += dropped
                 while channel.recv_stderr_ready():
                     total_bytes, dropped = _take(
                         channel.recv_stderr(4096),
@@ -448,7 +453,7 @@ def execute_command(
                         total_bytes,
                         effective_max_bytes,
                     )
-                    truncated = truncated or dropped
+                    discarded_bytes += dropped
                 break
 
         if timed_out:
@@ -458,11 +463,11 @@ def execute_command(
             total_bytes, dropped = _take(
                 partial_stdout, stdout_chunks, total_bytes, effective_max_bytes
             )
-            truncated = truncated or dropped
+            discarded_bytes += dropped
             total_bytes, dropped = _take(
                 partial_stderr, stderr_chunks, total_bytes, effective_max_bytes
             )
-            truncated = truncated or dropped
+            discarded_bytes += dropped
 
         exit_code = channel.recv_exit_status() if not timed_out else -1
         channel.close()
@@ -475,12 +480,13 @@ def execute_command(
     stderr_str = b"".join(stderr_chunks).decode("utf-8", errors="replace")
 
     logger.info(
-        "CMD host=%s user=%s exit=%s timeout=%s duration=%.2fs cmd=%r",
+        "CMD host=%s user=%s exit=%s timeout=%s duration=%.2fs discarded=%d cmd=%r",
         host,
         username,
         exit_code if not timed_out else "TIMEOUT",
         timed_out,
         duration,
+        discarded_bytes,
         command[:200],
     )
 
@@ -489,8 +495,9 @@ def execute_command(
         stderr=stderr_str,
         exit_code=exit_code,
         timed_out=timed_out,
-        truncated=truncated,
+        truncated=discarded_bytes > 0,
         duration_seconds=round(duration, 3),
+        discarded_bytes=discarded_bytes,
     )
 
 

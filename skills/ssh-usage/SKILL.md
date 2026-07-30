@@ -15,7 +15,7 @@ Test whether a host is reachable before doing anything else. Returns `reachable`
 Always ping a host first if you're unsure it's online.
 
 ### `execute_ssh_command` — Run shell commands
-Execute a shell command on a remote host. Returns `stdout`, `stderr`, `exit_code`, `timed_out`, `timeout_seconds`, `truncated`, and `duration_seconds`.
+Execute a shell command on a remote host. Returns `stdout`, `stderr`, `exit_code`, `timed_out`, `timeout_seconds`, `truncated`, `discarded_bytes`, and `duration_seconds`.
 
 Large output is spooled to disk rather than returned in full, which adds `stdout_output_id` / `stderr_output_id` and a `hint` — see [Large output is spooled, not lost](#large-output-is-spooled-not-lost).
 
@@ -42,7 +42,7 @@ Key parameters:
 - `ignore_case`: Case-insensitive matching for `mode="grep"`.
 - `context`: Lines of context shown around each grep match, like `grep -C`.
 - `max_matches`: Stop after this many matches. Defaults to 100.
-- `start_line`: 1-indexed first line for `mode="slice"`.
+- `start_line`: 1-indexed line to start from, for `mode="slice"` **and** `mode="grep"`. Pass back a capped response's `next_start_line` to continue.
 
 Choosing a mode:
 
@@ -54,7 +54,11 @@ Choosing a mode:
 | `slice` | You're walking a region deliberately. Feed `next_start_line` back in to page. |
 | `full` | The payload is genuinely small and you want all of it. |
 
-Every response reports `total_lines`, `total_bytes`, `next_start_line`, a `source` block naming the command and host that produced it, and `truncated` — which here means *this response* hit the per-call ceiling, **not** that data was lost.
+Every response reports `total_lines`, `total_bytes`, `next_start_line`, and a `source` block naming the command and host that produced it.
+
+**Paging works the same in every mode, including `grep`.** When a response is cut short it sets `response_capped: true` and returns a `next_start_line`; pass that back as `start_line` to continue. A resumed `grep` picks up after the last match it already returned, so a haystack with more matches than `max_matches` is still fully reachable — you do not need to keep raising `max_matches`. In grep mode `matches` counts what remains from `start_line` onward, not the whole file.
+
+> `response_capped` is benign — it means *this response* hit its byte ceiling, nothing more. It is **not** the same as `truncated` / `source.truncated`, which means output was permanently lost. See below.
 
 ```
 read_command_output(output_id="out_a3f19c2b7d10", mode="grep",
@@ -177,7 +181,7 @@ There are two separate limits, and they mean different things:
 | Limit | Signal | Meaning |
 |---|---|---|
 | `SSH_MCP_INLINE_OUTPUT_LIMIT` (10 KB) | `output_id` present | Output was **spooled to disk**. Nothing is lost — go read it. |
-| `SSH_MCP_MAX_OUTPUT_BYTES` (10 MiB) | `truncated: true` | Output exceeded the capture cap. Data was **permanently lost**. |
+| `SSH_MCP_MAX_OUTPUT_BYTES` (10 MiB) | `truncated: true` | Output exceeded the capture cap. Data was **permanently lost** — it is *not* in the spool. |
 
 When a stream is spooled, the inline `stdout` / `stderr` / `content` holds only a head-and-tail excerpt with an omission marker in the middle, and the response gains `stdout_output_id` (or `output_id` for `download_file` / `find`), `stdout_total_lines`, `stdout_total_bytes`, and a `hint`.
 
@@ -194,9 +198,32 @@ read_command_output(output_id="out_a3f19c2b7d10", mode="grep",
 -> {matches: 2, content: "3417:E: Could not get lock /var/lib/dpkg/lock-frontend\n--\n3418:W: ..."}
 ```
 
-Handles expire (default 1 hour), so read what you need in the same session. If a handle has expired, re-run the original command.
+Handles expire (default 1 hour), so read what you need in the same session. If a handle has expired, re-run the original command. Handles are **process-global, not session-scoped** — a handle stays readable from any session against the same server until it expires. This is intended.
 
 **Do not loop `mode="full"` over a multi-megabyte payload** — it returns one capped page at a time, and paging through all of it recreates exactly the context blowup that spooling exists to prevent. Search with `grep` first, then `tail`.
+
+#### Check `truncated` before you trust a handle
+
+**If `truncated: true`, the handle is not the whole story.** Output past the capture cap was *discarded*, not spooled — it is not in the handle and no amount of reading will recover it. The response carries a `warning` saying so, and `source.discarded_bytes` says how much was lost.
+
+The failure this prevents is subtle and was seen in real use:
+
+```
+execute_ssh_command(host, "ls -laR /usr /etc")
+-> truncated: true, stdout_total_lines: 22034, discarded_bytes: 1204338
+
+read_command_output(output_id=..., mode="grep", pattern="^/usr/lib/systemd/system:")
+-> matches: 0
+```
+
+Zero matches. But `ls -R` walks alphabetically and the capture died inside `/usr/lib/python3/`, so it never reached `/usr/lib/systemd/`. **A search that finds nothing in a truncated handle does not prove absence.** Concluding "the host has no systemd unit directory" from that would be wrong.
+
+When you see `truncated: true`, do not search the handle — re-run with a remote-side filter that captures only what you need:
+
+```
+✅ execute_ssh_command(host, "ls -d /usr/lib/systemd/system")
+✅ execute_ssh_command(host, "find /usr -name '*.service' | head -50")
+```
 
 ### SSH credentials
 Username and SSH key are configured server-side. You do not provide credentials per-call — the server handles authentication automatically.

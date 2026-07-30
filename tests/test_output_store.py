@@ -113,7 +113,7 @@ class TestRead:
         assert (result["start_line"], result["end_line"]) == (1, 3)
         assert result["next_start_line"] == 4
         assert result["total_lines"] == 200
-        assert result["truncated"] is False
+        assert result["response_capped"] is False
 
     def test_tail(self, store):
         meta, _ = _seed(store)
@@ -133,13 +133,13 @@ class TestRead:
         meta, text = _seed(store, lines=5)
         result = store.read(meta.output_id, mode="full")
         assert result["content"] == text
-        assert result["truncated"] is False
+        assert result["response_capped"] is False
         assert result["next_start_line"] is None
 
     def test_full_respects_byte_ceiling(self, store):
         meta, _ = _seed(store)
         result = store.read(meta.output_id, mode="full", max_bytes=30)
-        assert result["truncated"] is True
+        assert result["response_capped"] is True
         assert len(result["content"].encode("utf-8")) <= 30
         assert result["next_start_line"] == result["end_line"] + 1
 
@@ -200,7 +200,7 @@ class TestGrep:
         result = store.read(meta.output_id, mode="grep", pattern="alpha")
         assert result["matches"] == 2
         assert result["content"] == "1:alpha\n--\n4:alpha again"
-        assert result["truncated"] is False
+        assert result["response_capped"] is False
 
     def test_ignore_case(self, store):
         meta = store.store(
@@ -222,12 +222,12 @@ class TestGrep:
         result = store.read(meta.output_id, mode="grep", pattern="line", max_matches=5)
         assert result["matches"] == 100
         assert result["matches_returned"] == 5
-        assert result["truncated"] is True
+        assert result["response_capped"] is True
 
     def test_byte_ceiling_flags_truncation(self, store):
         meta, _ = _seed(store, lines=100)
         result = store.read(meta.output_id, mode="grep", pattern="line", max_bytes=40)
-        assert result["truncated"] is True
+        assert result["response_capped"] is True
         assert len(result["content"].encode("utf-8")) <= 40 + MAX_LINE_CHARS
 
     def test_invalid_regex_raises(self, store):
@@ -343,3 +343,102 @@ class TestSingleton:
         reset_store()
         with pytest.raises(OutputNotFoundError):
             get_store().meta(meta.output_id)
+
+
+class TestTruncationWarning:
+    """A truncated handle must never read as complete.
+
+    Reported from live testing: `ls -laR /usr /etc` was cut at the capture cap
+    inside /usr/lib/python3/, a grep for '^/usr/lib/systemd/system:' returned
+    zero matches, and the hint said the rest was readable from the spool. An
+    agent following that would report the host has no systemd unit directory.
+    """
+
+    def _truncated(self, store, discarded=4096):
+        return store.store(
+            "\n".join(f"/usr/lib/a{i}: dir" for i in range(200)),
+            source="execute_ssh_command", stream="stdout", host="h",
+            label="ls -laR /usr /etc", truncated=True, discarded_bytes=discarded,
+        )
+
+    def test_read_of_truncated_handle_carries_a_warning(self, store):
+        meta = self._truncated(store)
+        result = store.read(meta.output_id, mode="grep", pattern="systemd")
+        assert result["matches"] == 0
+        assert "warning" in result
+        assert "LOST" in result["warning"]
+        assert "does NOT prove absence" in result["warning"]
+
+    def test_warning_reports_the_exact_loss_when_known(self, store):
+        meta = self._truncated(store, discarded=1234)
+        assert "1234 bytes" in store.read(meta.output_id)["warning"]
+
+    def test_warning_is_honest_when_the_loss_is_unknown(self, store):
+        meta = store.store(
+            "partial", source="download_file", stream="content", host="h",
+            label="/var/log/big", truncated=True,
+        )
+        assert "unknown amount" in store.read(meta.output_id)["warning"].lower()
+
+    def test_intact_handle_carries_no_warning(self, store):
+        meta, _ = _seed(store, lines=10)
+        assert "warning" not in store.read(meta.output_id)
+
+    def test_warning_appears_in_every_mode(self, store):
+        meta = self._truncated(store)
+        for mode in ("head", "tail", "full", "slice"):
+            assert "warning" in store.read(meta.output_id, mode=mode), mode
+        assert "warning" in store.read(meta.output_id, mode="grep", pattern="a1")
+
+    def test_source_block_exposes_the_loss(self, store):
+        meta = self._truncated(store, discarded=999)
+        source = store.read(meta.output_id)["source"]
+        assert source["truncated"] is True
+        assert source["discarded_bytes"] == 999
+
+
+class TestGrepPagination:
+    """grep must be resumable; max_matches alone leaves a tail unreachable."""
+
+    def _many(self, store, n=500):
+        return store.store(
+            "\n".join(f"line {i} match" for i in range(1, n + 1)),
+            source="execute_ssh_command", stream="stdout", host="h", label="l",
+        )
+
+    def test_capped_grep_returns_a_resume_point(self, store):
+        meta = self._many(store)
+        first = store.read(meta.output_id, mode="grep", pattern="match", max_matches=8)
+        assert first["matches_returned"] == 8
+        assert first["response_capped"] is True
+        assert first["next_start_line"] is not None
+
+    def test_resuming_continues_without_repeating(self, store):
+        meta = self._many(store, n=50)
+        seen, start, guard = [], 1, 0
+        while start and guard < 50:
+            page = store.read(meta.output_id, mode="grep", pattern="match",
+                              max_matches=7, start_line=start)
+            seen.extend(
+                int(ln.split(":")[0])
+                for ln in page["content"].split("\n")
+                if ln != "--"
+            )
+            start = page["next_start_line"]
+            guard += 1
+        assert seen == sorted(seen), "pages must not go backwards"
+        assert len(seen) == len(set(seen)), "pages must not repeat lines"
+        assert seen == list(range(1, 51)), "every match must be reachable"
+
+    def test_matches_counts_from_the_resume_point(self, store):
+        meta = self._many(store, n=100)
+        whole = store.read(meta.output_id, mode="grep", pattern="match")
+        assert whole["matches"] == 100
+        later = store.read(meta.output_id, mode="grep", pattern="match", start_line=61)
+        assert later["matches"] == 40
+
+    def test_uncapped_grep_has_no_resume_point(self, store):
+        meta = self._many(store, n=5)
+        result = store.read(meta.output_id, mode="grep", pattern="match")
+        assert result["response_capped"] is False
+        assert result["next_start_line"] is None
