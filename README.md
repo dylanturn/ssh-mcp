@@ -145,6 +145,20 @@ The spool holds captured remote output, which can include the contents of privil
 
 Running with `docker run` instead of compose? Pass `-v ssh-mcp-spool:/var/spool/ssh-mcp`. Without any mount the server still works — it falls back to a per-process temp directory removed at shutdown.
 
+**If you see `Permission denied: /var/spool/ssh-mcp/out_….txt`:** the spool directory is not writable by the user the server runs as. The image creates it `1777` (sticky, like `/tmp`) so any uid can use it, but **Docker only applies image permissions to an *empty* volume** — a volume created by an earlier build keeps whatever it had. Recreate it:
+
+```bash
+docker compose down -v && docker compose up --build
+```
+
+To check what the container actually sees:
+
+```bash
+docker compose run --rm --entrypoint sh ssh-mcp -c 'id; stat -c "%a %U:%G" /var/spool/ssh-mcp'
+```
+
+The server no longer *fails* on this: the command still returns its output as an excerpt, with a `spool_error` explaining the cause. But there is deliberately no fallback to a temp directory — writing captured remote output somewhere you did not configure would defeat the point of choosing the location, so large output simply is not spooled until the directory is fixed.
+
 **Build and run manually with `docker`:**
 
 ```bash

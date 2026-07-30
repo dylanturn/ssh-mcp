@@ -25,9 +25,15 @@ ENV SSH_MCP_TRANSPORT=streamable-http \
 
 # Spool directory for oversized command output.  Created here so the image
 # works without a volume; mount one over it (see docker-compose.yml) to keep
-# bulk scratch data out of the container's writable layer.  The server also
-# creates it on demand, but pre-creating it fixes the 0700 permissions.
-RUN mkdir -p /var/spool/ssh-mcp && chmod 700 /var/spool/ssh-mcp
+# bulk scratch data out of the container's writable layer.
+#
+# Mode 1777 (like /tmp), not 0700: the image has no USER, but deployments
+# routinely override it (`user:` in compose, `docker run --user`, rootless
+# podman) and a root-owned 0700 directory is unwritable for any other uid —
+# which turned every large-output command into a hard error.  The sticky bit
+# stops one uid removing another's files, and the server writes payloads 0600
+# so a shared directory does not mean shared contents.
+RUN mkdir -p /var/spool/ssh-mcp && chmod 1777 /var/spool/ssh-mcp
 
 EXPOSE 8000
 

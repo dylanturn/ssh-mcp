@@ -24,6 +24,7 @@ singleton with :func:`get_store` / :func:`reset_store` for test isolation.
 from __future__ import annotations
 
 import atexit
+import errno
 import json
 import logging
 import os
@@ -97,6 +98,13 @@ def loss_warning(discarded_bytes: int = 0) -> str:
         f"handle holds only the portion captured before the cut. A search that "
         f"finds nothing here does NOT prove absence. Re-run the command with a "
         f"remote-side filter (| grep …, | tail -200, -q) to capture what you need."
+    )
+
+
+def _open_private(path: str):
+    """Open *path* for writing with mode 0600, race-free."""
+    return os.fdopen(
+        os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb"
     )
 
 
@@ -186,7 +194,12 @@ class OutputStore:
             return self._ensure_dir()
 
     def _ensure_dir(self) -> str:
-        """Return the spool directory.  Caller must hold ``self._lock``."""
+        """Return the spool directory.  Caller must hold ``self._lock``.
+
+        Reading only needs the directory to exist; writability is checked
+        separately by :meth:`_require_writable`, so a read-only mount can still
+        serve handles spooled before it became read-only.
+        """
         if self._dir is None:
             if self._configured_dir:
                 os.makedirs(self._configured_dir, mode=0o700, exist_ok=True)
@@ -196,6 +209,27 @@ class OutputStore:
                 self._dir = tempfile.mkdtemp(prefix="ssh-mcp-spool-")
                 self._owns_dir = True
         return self._dir
+
+    def _require_writable(self, directory: str) -> None:
+        """Raise a diagnosable error if *directory* cannot be written to.
+
+        Deliberately no fallback to a temp directory.  The operator chose this
+        location — it may be sized for the spool budget, or a tmpfs precisely so
+        that captured output never reaches disk — and quietly writing remote
+        command output somewhere else would defeat that while hiding the
+        misconfiguration.  The caller degrades the response instead.
+        """
+        if os.access(directory, os.W_OK | os.X_OK):
+            return
+        raise PermissionError(
+            errno.EACCES,
+            f"spool directory {directory!r} is not writable by uid "
+            f"{os.geteuid()}. Fix its ownership or permissions (the container "
+            f"image creates it mode 1777), or point SSH_MCP_SPOOL_DIR "
+            f"somewhere writable. Note that Docker only applies image "
+            f"permissions to an empty volume — an existing one keeps its own",
+            directory,
+        )
 
     def _path(self, output_id: str, suffix: str) -> str:
         if not _ID_RE.match(output_id or ""):
@@ -234,13 +268,16 @@ class OutputStore:
 
         with self._lock:
             directory = self._ensure_dir()
+            self._require_writable(directory)
             self._sweep_locked(directory)
-            with open(os.path.join(directory, meta.output_id + ".txt"), "wb") as fh:
+            # 0600 explicitly: the spool directory may be shared-writable (so a
+            # container running as any uid can use it), but captured output can
+            # include the contents of privileged files, so the payloads must not
+            # be readable by others.
+            with _open_private(os.path.join(directory, meta.output_id + ".txt")) as fh:
                 fh.write(raw)
-            with open(
-                os.path.join(directory, meta.output_id + ".json"), "w", encoding="utf-8"
-            ) as fh:
-                json.dump(asdict(meta), fh)
+            with _open_private(os.path.join(directory, meta.output_id + ".json")) as fh:
+                fh.write(json.dumps(asdict(meta)).encode("utf-8"))
 
         logger.info(
             "SPOOL id=%s source=%s stream=%s host=%s bytes=%d lines=%d",

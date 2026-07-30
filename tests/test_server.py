@@ -596,3 +596,36 @@ class TestTruncationIsNotReassuring:
         # `truncated` means data loss; the per-call ceiling must not reuse it.
         assert "truncated" not in result
         assert "response_capped" in result
+
+
+class TestSpoolFailureDegrades:
+    """A broken spool must not fail a command that ran successfully."""
+
+    def _run(self, exc):
+        result = CommandResult(stdout="line\n" * 500, stderr="", exit_code=0)
+        with patch("ssh_mcp.server.validate_host", return_value="10.0.0.5"), \
+             patch("ssh_mcp.server.execute_command", return_value=result), \
+             patch("ssh_mcp.server.get_store") as get_store_mock:
+            get_store_mock.return_value.store.side_effect = exc
+            return execute_ssh_command(host="10.0.0.5", command="ls -laR /usr")
+
+    def test_permission_denied_does_not_raise(self, small_inline_limit):
+        payload = self._run(PermissionError(13, "Permission denied"))
+        assert payload["exit_code"] == 0
+        assert "error" not in payload
+
+    def test_reports_the_spool_failure_actionably(self, small_inline_limit):
+        payload = self._run(PermissionError(13, "Permission denied"))
+        err = payload["stdout_spool_error"]
+        assert "Permission denied" in err
+        assert "server-side configuration problem" in err
+
+    def test_no_handle_is_offered_when_spooling_failed(self, small_inline_limit):
+        payload = self._run(OSError(28, "No space left on device"))
+        assert "stdout_output_id" not in payload
+        assert "could not be spooled" in payload["stdout"]
+
+    def test_output_excerpt_is_still_returned(self, small_inline_limit):
+        payload = self._run(OSError(30, "Read-only file system"))
+        assert payload["stdout"].startswith("line")
+        assert payload["stdout_total_lines"] == 500

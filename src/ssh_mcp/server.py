@@ -53,6 +53,8 @@ from .output_store import (
 )
 from .security import CIDRValidationError, validate_host
 
+logger = logging.getLogger(__name__)
+
 # ---------------------------------------------------------------------------
 # Logging setup
 # ---------------------------------------------------------------------------
@@ -118,15 +120,40 @@ def _maybe_spool(
     if len(text.encode("utf-8")) <= cfg.inline_output_limit:
         return text, {}
 
-    meta = get_store().store(
-        text,
-        source=source,
-        stream=stream,
-        host=host,
-        label=label,
-        truncated=truncated,
-        discarded_bytes=discarded_bytes,
-    )
+    try:
+        meta = get_store().store(
+            text,
+            source=source,
+            stream=stream,
+            host=host,
+            label=label,
+            truncated=truncated,
+            discarded_bytes=discarded_bytes,
+        )
+    except OSError as exc:
+        # Spooling is an optimisation — a full disk, a read-only mount, or a
+        # spool directory the server cannot write must not turn a command that
+        # ran fine into a failed tool call.  Degrade to a preview and say so.
+        logger.error("Could not spool %s output: %s", stream, exc)
+        head, tail, omitted_lines, omitted_bytes = preview(
+            text, cfg.inline_output_limit
+        )
+        marker = (
+            f"… {omitted_lines} lines / {omitted_bytes} bytes omitted — output "
+            f"could not be spooled ({exc.__class__.__name__}), so there is no "
+            f"handle to read them with …"
+        )
+        return "\n".join(part for part in (head, marker, tail) if part), {
+            f"{prefix}spool_error": (
+                f"Output exceeded the inline limit but could not be written to "
+                f"the spool directory: {exc}. Only the excerpt above is "
+                f"available — re-run with a remote-side filter (| tail -200, "
+                f"| grep …) to get what you need. This is a server-side "
+                f"configuration problem, not a problem with your command."
+            ),
+            f"{prefix}total_lines": len(text.splitlines()),
+            f"{prefix}total_bytes": len(text.encode("utf-8")),
+        }
     head, tail, omitted_lines, omitted_bytes = preview(text, cfg.inline_output_limit)
     marker = (
         f"… {omitted_lines} lines / {omitted_bytes} bytes omitted — "

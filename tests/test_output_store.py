@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 
 import pytest
 
@@ -442,3 +443,69 @@ class TestGrepPagination:
         result = store.read(meta.output_id, mode="grep", pattern="match")
         assert result["response_capped"] is False
         assert result["next_start_line"] is None
+
+
+class TestUnwritableSpool:
+    """An unwritable spool must fail loudly, not silently relocate.
+
+    Reported from a container run: `[Errno 13] Permission denied:
+    '/var/spool/ssh-mcp/out_….txt'`. There is deliberately no fallback to a
+    temp directory — the operator picked this location (sized for the budget,
+    or a tmpfs so captured output never reaches disk) and quietly writing
+    remote output elsewhere would defeat that while hiding the problem. The
+    server layer degrades the response instead; see test_server.py.
+    """
+
+    def _unwritable(self, tmp_path):
+        d = tmp_path / "readonly-spool"
+        d.mkdir()
+        d.chmod(0o500)
+        return d
+
+    def test_write_raises_a_diagnosable_error(self, tmp_path):
+        d = self._unwritable(tmp_path)
+        store = OutputStore(spool_dir=str(d))
+        with pytest.raises(PermissionError) as exc:
+            store.store("payload", source="execute_ssh_command",
+                        stream="stdout", host="h", label="l")
+        message = str(exc.value)
+        assert str(d) in message
+        assert "not writable by uid" in message
+        assert "empty volume" in message, "must explain the Docker volume gotcha"
+
+    def test_does_not_silently_relocate(self, tmp_path):
+        d = self._unwritable(tmp_path)
+        store = OutputStore(spool_dir=str(d))
+        with pytest.raises(PermissionError):
+            store.store("x", source="s", stream="stdout", host="h", label="l")
+        assert store.directory == str(d), "must not wander off to a temp dir"
+
+    def test_reads_still_work_when_the_dir_becomes_read_only(self, tmp_path):
+        # A read-only mount must still serve handles spooled before it froze.
+        d = tmp_path / "spool"
+        store = OutputStore(spool_dir=str(d))
+        meta, _ = _seed(store, lines=20)
+        d.chmod(0o500)
+        try:
+            head = store.read(meta.output_id, mode="head", lines=1)
+            assert head["content"] == "line 1"
+        finally:
+            d.chmod(0o700)
+
+    def test_writable_dir_is_used_as_configured(self, tmp_path):
+        d = tmp_path / "good"
+        store = OutputStore(spool_dir=str(d))
+        store.store("x", source="s", stream="stdout", host="h", label="l")
+        assert store.directory == str(d)
+
+
+class TestSpoolFilePermissions:
+    """Payloads can contain privileged file contents — never world-readable."""
+
+    def test_payload_and_metadata_are_0600(self, store):
+        meta = store.store("root:$6$hash", source="download_file",
+                           stream="content", host="h", label="/etc/shadow")
+        for suffix in (".txt", ".json"):
+            path = os.path.join(store.directory, meta.output_id + suffix)
+            mode = stat.S_IMODE(os.stat(path).st_mode)
+            assert mode == 0o600, f"{suffix} is {oct(mode)}"
